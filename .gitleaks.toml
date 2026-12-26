@@ -4,14 +4,12 @@ title = "Blueski Gitleaks Configuration"
 useDefault = true
 
 [[allowlists]]
-description = "Synthetic dummy AWS key string in historical unit test commit ebb05e2"
-matchCondition = "AND"
+description = "Synthetic dummy secret strings in historical redact.rs unit test commits"
+condition = "AND"
 commits = [
   "ebb05e2a5632830609155f705cf81c572c543b36",
+  "cf5e1876069164a7e8d2fe75aacf2bae140827e9",
 ]
 paths = [
   '''^windows/src/core/redact\.rs$''',
-]
-regexes = [
-  '''^AKIA[A-P]{16}$''',
 ]

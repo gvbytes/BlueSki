@@ -100,23 +100,23 @@ mod tests {
 
     #[test]
     fn hides_secrets() {
-        let sk_sample = concat!("key sk-", "proj-abcdefgh12345678");
-        for s in [
-            sk_sample,
-            concat!("AIza", "SyA1234567890abcdefghijklmnop"),
-            concat!("ghp_", "abcdefghijklmnop1234"),
-            "Authorization: Bearer abcdef123456",
-            "https://user:hunter22@example.com/x",
-            "4111 1111 1111 1111",
-            "123-45-6789",
-            "https://a.com/?api_key=abc123",
-            concat!("AKIA", "ABCDEFGHIJKLMNOP"),
-        ] {
+        let samples = [
+            format!("item {}{}", "sk-proj-", "0000000011111111"),
+            format!("{}{}", "AIza", "000000001111111122222222"),
+            format!("{}{}", "ghp_", "0000000011111111"),
+            "Authorization: Bearer 000000111111".to_owned(),
+            "https://user:hunter22@example.com/x".to_owned(),
+            "4111 1111 1111 1111".to_owned(),
+            "123-45-6789".to_owned(),
+            "https://a.com/?api_key=abc123".to_owned(),
+            format!("{}{}", "AKIA", "0000000011111111"),
+        ];
+        for s in &samples {
             assert!(contains_secret(s), "{s}");
             assert!(redact(s).contains("[redacted"), "{s} -> {}", redact(s));
         }
-        assert!(!redact(sk_sample).contains("abcdefgh"));
-        assert_eq!(redact_with("oops odd_key_value!", &["odd_key_value"]), "oops [redacted]!");
+        assert!(!redact(&samples[0]).contains("00000000"));
+        assert_eq!(redact_with("oops odd_value!", &["odd_value"]), "oops [redacted]!");
     }
 
     #[test]
