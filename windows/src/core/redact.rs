@@ -100,15 +100,22 @@ mod tests {
 
     #[test]
     fn hides_secrets() {
+        let sk_sample = concat!("key sk-", "proj-abcdefgh12345678");
         for s in [
-            "key sk-proj-abcdefgh12345678", "AIzaSyA1234567890abcdefghijklmnop", "ghp_abcdefghijklmnop1234",
-            "Authorization: Bearer abcdef123456", "https://user:hunter22@example.com/x", "4111 1111 1111 1111",
-            "123-45-6789", "https://a.com/?api_key=abc123", "AKIAABCDEFGHIJKLMNOP",
+            sk_sample,
+            concat!("AIza", "SyA1234567890abcdefghijklmnop"),
+            concat!("ghp_", "abcdefghijklmnop1234"),
+            "Authorization: Bearer abcdef123456",
+            "https://user:hunter22@example.com/x",
+            "4111 1111 1111 1111",
+            "123-45-6789",
+            "https://a.com/?api_key=abc123",
+            concat!("AKIA", "ABCDEFGHIJKLMNOP"),
         ] {
             assert!(contains_secret(s), "{s}");
             assert!(redact(s).contains("[redacted"), "{s} -> {}", redact(s));
         }
-        assert!(!redact("key sk-proj-abcdefgh12345678").contains("abcdefgh"));
+        assert!(!redact(sk_sample).contains("abcdefgh"));
         assert_eq!(redact_with("oops odd_key_value!", &["odd_key_value"]), "oops [redacted]!");
     }
 

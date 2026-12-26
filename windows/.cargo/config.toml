@@ -1,8 +1,18 @@
 # Cargo reads this only when it runs inside this folder, so build.ps1 changes to it first.
 [env]
 # The speech engine's build drops the compiler's own optimisation in release mode, which makes it 16 times slower.
-CMAKE_C_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
-CMAKE_CXX_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
+# Use /MT (static MSVC runtime) so blueski.exe runs on fresh Windows PCs without needing VC++ Redistributable.
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+CMAKE_C_FLAGS_RELEASE = "/MT /O2 /Ob2 /DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "/MT /O2 /Ob2 /DNDEBUG"
+CMAKE_C_FLAGS_DEBUG = "/MT /O2 /DNDEBUG"
+CMAKE_CXX_FLAGS_DEBUG = "/MT /O2 /DNDEBUG"
 # The same instructions on every build machine, rather than whatever that machine happens to have.
 GGML_NATIVE = "OFF"
 GGML_AVX2 = "ON"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

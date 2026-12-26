@@ -51,6 +51,18 @@ if (-not $env:LIBCLANG_PATH) {
 # The Microsoft linker cannot open very long paths, so build output goes somewhere short.
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'Temp\bsk' }
 
+# Link the MSVC runtime statically (avoids missing MSVCP140/VCRUNTIME140 DLL errors on fresh PCs)
+# and scrub local username/workspace paths from both blueski.exe and blueski-mcp.exe.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$rustFlags = @(
+    '-C', 'target-feature=+crt-static',
+    "--remap-path-prefix=$cargoHome=/cargo",
+    "--remap-path-prefix=$env:CARGO_TARGET_DIR=/target",
+    "--remap-path-prefix=$here=/src",
+    "--remap-path-prefix=$env:USERPROFILE=/u"
+)
+$env:CARGO_ENCODED_RUSTFLAGS = ($rustFlags -join [char]0x1f)
+
 & (Join-Path $here 'get-models.ps1')
 
 # Cargo reads .cargo\config.toml only from the folder it runs in, and the speech engine's speed depends on it.
