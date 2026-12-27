@@ -3,7 +3,7 @@ name: Windows
 on:
   push:
     branches: [main]
-    tags: ["v*", "V*"]
+    tags: ["v*", "V*", "windows-v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -53,6 +53,10 @@ jobs:
           $version = [regex]::Match((Get-Content windows/Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
           $env:BLUESKI_RELEASE_URL = "https://github.com/$env:REPO/releases/download/$env:REF_NAME/Blueski-$version-Windows.zip"
           ./windows/build.ps1 -Package
+          $standaloneExe = "windows/dist/Blueski-$version-Windows-x64.exe"
+          Copy-Item "windows/dist/blueski.exe" $standaloneExe -Force
+          $exeHash = (Get-FileHash $standaloneExe -Algorithm SHA256).Hash.ToLower()
+          Add-Content -Encoding ascii "windows/dist/SHA256SUMS-Windows.txt" "$exeHash  Blueski-$version-Windows-x64.exe"
 
       - name: Upload
         if: ${{ github.ref_type == 'tag' }}
@@ -60,6 +64,86 @@ jobs:
         with:
           name: blueski-windows-release
           path: |
-            windows/dist/*.zip
+            windows/dist/Blueski-*-Windows.zip
+            windows/dist/Blueski-*-Windows-x64.exe
             windows/dist/SHA256SUMS-Windows.txt
             windows/dist/update-manifest-windows.signed.json
+
+  publish-windows-release:
+    name: Publish Windows GitHub Release
+    needs: [windows]
+    if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'windows-v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blueski-windows-release
+          path: release-assets
+
+      - name: Publish Windows GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WIN_VER="$(sed -nE 's/^version = "([^"]+)"/\1/p' windows/Cargo.toml | head -n1)"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+          WIN_ZIP="Blueski-${WIN_VER}-Windows.zip"
+          WIN_EXE="Blueski-${WIN_VER}-Windows-x64.exe"
+
+          for req in \
+            "release-assets/${WIN_ZIP}" \
+            "release-assets/${WIN_EXE}" \
+            "release-assets/SHA256SUMS-Windows.txt"; do
+            if [ ! -f "$req" ]; then
+              echo "Missing expected Windows release asset: $req" >&2
+              exit 1
+            fi
+          done
+
+          cat > release-notes.md <<EOF
+          > **Windows Build Only (\`x86-64\`)** — Looking for **macOS**? Download the macOS build (\`Blueski-1.0.0-Mac.dmg\` / \`.zip\` or Homebrew Cask) from [Release V1.0.0](https://github.com/${REPO}/releases/tag/V1.0.0).
+
+          ## Choose your platform
+
+          | Platform | Download | What's Included | Requirements |
+          | :--- | :--- | :--- | :--- |
+          | **Windows (this release)** | [\`${WIN_ZIP}\`](${BASE_URL}/${WIN_ZIP}) *(Recommended)* | \`blueski.exe\`, \`blueski-mcp.exe\`, \`README.md\`, \`LICENSE\` | Windows 10 (19041+) / 11 (64-bit x86-64) |
+          | **Windows (standalone)** | [\`${WIN_EXE}\`](${BASE_URL}/${WIN_EXE}) | Standalone \`blueski.exe\` without MCP server | Windows 10 (19041+) / 11 (64-bit x86-64) |
+          | **Windows checksums** | [\`SHA256SUMS-Windows.txt\`](${BASE_URL}/SHA256SUMS-Windows.txt) | SHA-256 verification hashes | — |
+          | **macOS (separate release)** | [Release \`V1.0.0\` (macOS)](https://github.com/${REPO}/releases/tag/V1.0.0) | \`Blueski-1.0.0-Mac.dmg\` & \`Blueski-1.0.0-Mac.zip\` | macOS 14+ (Apple Silicon) |
+
+          ---
+
+          ### Windows Installation & Notes
+          - **Recommended:** Download \`${WIN_ZIP}\`, extract it to any folder, and run \`blueski.exe\`. Keep \`blueski-mcp.exe\` in the same folder if you use MCP server integration.
+          - **Standalone:** Download \`${WIN_EXE}\` and run it directly. Both binaries are built with the statically linked MSVC runtime (\`+crt-static\`), so no separate Visual C++ Redistributable install is needed.
+          - **SmartScreen:** This binary is not Authenticode-signed yet, so Windows SmartScreen may show a warning on first launch (*More info -> Run anyway*).
+          - **Controls:** Hold **Alt + Space** for push-to-talk, tap **Alt + Space** to toggle the drawer, and press **Esc** twice to stop.
+          - Full details: [Windows Guide](https://github.com/${REPO}/blob/${TAG}/windows/README.md).
+          EOF
+
+          mapfile -t ASSETS < <(find release-assets -type f | sort)
+          echo "Publishing ${#ASSETS[@]} Windows assets for ${TAG}:"
+          printf '  - %s\n' "${ASSETS[@]}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "Blueski v${WIN_VER} — Windows (x64)" \
+              --notes-file release-notes.md
+            gh release upload "$TAG" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Blueski v${WIN_VER} — Windows (x64)" \
+              --notes-file release-notes.md
+          fi
