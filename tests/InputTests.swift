@@ -84,7 +84,7 @@ import AppKit
         let partial = PartialTypeResult(fullText:"LOVE", typedCharacters:2, completed:false)
         precondition(partial.typedPrefix == "LO" && partial.remainingSuffix == "VE")
 
-        // Benson ease-out smooth scroll & chrome-safe retargeting checks
+        // Ease-out smooth scroll & chrome-safe retargeting checks
         var scrollDeltas:[Int64] = []
         var sawCursorWarp = false
         try await Events.scrollSmooth(totalPixelsY:360, steps:6, stepDelayNs:100_000, at:point, preserveCursor:true, moveCursor:false) { ev in

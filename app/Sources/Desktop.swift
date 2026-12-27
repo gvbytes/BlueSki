@@ -184,7 +184,7 @@ func findControlFast(_ window:AXUIElement, matching query:String) -> Control? {
     return partial
 }
 
-/// App-targeted AX hit test (works even when the app is unfocused in Background Mode, inspired by Freefall AX.swift).
+/// App-targeted AX hit test (works even when the app is unfocused in Background Mode).
 func elementOrDeepest(at point:CGPoint, in root:AXUIElement) -> AXUIElement? {
     var direct:AXUIElement?
     if AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &direct) == .success, let el = direct {
@@ -491,18 +491,19 @@ private final class ArrowOverlayView: NSView {
 }
 
 @MainActor func appURL(_ name:String) -> URL? {
-    if name.lowercased() == "browser",let url = NSWorkspace.shared.urlForApplication(toOpen:URL(string:"https://example.com")!) {return url}
-    let keys = ["vs code":"Visual Studio Code","vscode":"Visual Studio Code","text edit":"TextEdit","system preferences":"System Settings","safari browser":"Safari","browser":"Safari","files":"Finder","settings":"System Settings","chrome":"Google Chrome"]
-    let target = keys[name.lowercased()] ?? name
-    if let app = NSWorkspace.shared.runningApplications.first(where:{$0.activationPolicy == .regular && $0.localizedName?.caseInsensitiveCompare(target) == .orderedSame}),let url = app.bundleURL {return url}
+    // Dynamic macOS Spotlight metadata index (MDQuery) — zero hardcoded app alias dictionary.
+    if let spotlightMatch = SpotlightIndex.resolveAppURL(name) {
+        return spotlightMatch
+    }
+    // Lightweight filesystem fallback if Spotlight indexing is paused on a volume.
     for dir in ["/Applications","/Applications/Utilities","/System/Applications","/System/Applications/Utilities","/System/Library/CoreServices",NSHomeDirectory()+"/Applications"] {
         let root = URL(fileURLWithPath:dir)
-        if let file = (try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil))?.first(where:{$0.lastPathComponent.caseInsensitiveCompare(target+".app") == .orderedSame}) {return file}
+        if let file = (try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil))?.first(where:{$0.lastPathComponent.caseInsensitiveCompare(name+".app") == .orderedSame}) {return file}
     }
     return nil
 }
 
-/// Arrange/snap the frontmost app window (Benson-style Tier-0 tiling) cleanly without browser animation lag.
+/// Arrange/snap the frontmost app window cleanly without browser animation lag.
 func arrangeFrontmostWindow(_ layout:WindowTileLayout, visibleBoundsTopLeft:CGRect, app:NSRunningApplication? = NSWorkspace.shared.frontmostApplication) -> Bool {
     guard let app, let appBundle = app.bundleIdentifier?.lowercased(),
           appBundle != Bundle.main.bundleIdentifier?.lowercased() else { return false }

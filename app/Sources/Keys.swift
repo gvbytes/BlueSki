@@ -143,7 +143,7 @@ struct InspectRegion: Equatable, Sendable {
     }
 }
 
-/// Local speech-onset input hold gate (inspired by AnyDive pilot hesitation):
+/// Local speech-onset input hold gate:
 /// pauses desktop mouse/keyboard dispatches briefly when microphone voice activity starts
 /// so user interruptions land cleanly before queued actions fire.
 final class SpeechHesitationGate: @unchecked Sendable {
@@ -181,9 +181,15 @@ final class SpeechHesitationGate: @unchecked Sendable {
     }
 }
 
-enum MouseButtonKind: String, Equatable {
-    case left, right
-    var cgButton:CGMouseButton {self == .right ? .right : .left}
+enum MouseButtonKind: String, Equatable, Sendable {
+    case left, right, middle
+    var cgButton:CGMouseButton {
+        switch self {
+        case .left: return .left
+        case .right: return .right
+        case .middle: return .center
+        }
+    }
 }
 
 enum ExecutionMode: String, CaseIterable, Equatable {
@@ -400,7 +406,7 @@ struct LiveScrollParseResult: Equatable, Sendable {
     let isPureScroll:Bool
 }
 
-/// Real-time mid-speech scroll parser + 10s Scroll-Flow cue matcher (inspired by Benson):
+/// Real-time mid-speech scroll parser + 10s Scroll-Flow cue matcher:
 /// fires smooth scroll pulses at 0 ms partial speech without waiting for silence timers or any LLM.
 enum LiveScrollParser {
     static func looksLikeThirdPersonOrHypothetical(_ raw:String) -> Bool {
@@ -554,7 +560,7 @@ enum LiveScrollParser {
     }
 }
 
-/// Multi-step rewind recorder (inspired by Benson ActionJournal): tracks reversible actions per task
+/// Multi-step rewind recorder (`ActionJournal`): tracks reversible actions per task
 /// so `"rewind that"` / `"undo what you just did"` undoes typing, opened URLs, and app focus cleanly.
 enum ReversibleEntry: Equatable, Sendable {
     case switchedFromApp(bundleID:String, appName:String)
@@ -694,7 +700,7 @@ enum Tier2SafetyVerdict: Equatable, Sendable {
     case block(reason:String)
 }
 
-/// Two-tier action safety probe modeled on Skydive's Safety Gate:
+/// Two-tier action safety probe:
 /// Tier 1 probes every outgoing step in <1 ms (clean steps go straight out; flagged steps escalate to Tier 2).
 enum SemanticSafetyGate {
     private static let fastCleanActions = Set([

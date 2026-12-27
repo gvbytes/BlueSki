@@ -4,7 +4,7 @@ import Foundation
 import VideoToolbox
 import WebKit
 
-/// Hardware capability check for macOS VideoToolbox H.264 encoding (matching Skydive's live display stream).
+/// Hardware capability check for macOS VideoToolbox H.264 live display encoding.
 enum VideoToolboxH264Probe {
     static func supportsHardwareH264(width:Int32 = 1280, height:Int32 = 720) -> Bool {
         var session:VTCompressionSession?

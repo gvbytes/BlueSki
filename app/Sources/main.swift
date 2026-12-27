@@ -123,7 +123,7 @@ struct Palette: View {
                     .onHover { hoveringOrb = $0 }
                     .help(s.expanded ? "Shrink Blueski to logo" : "Click to open Blueski · ⌥ Space")
 
-            // 2. Live Camera Vision HUD Card (Skydive-style live mirrored viewfinder below the orb)
+            // 2. Live Camera Vision HUD Card (live mirrored viewfinder below the orb)
             if let task = camera.liveTask {
                 LivePanel(camera:camera,task:task) {s.stop("Live task ended.")}
             } else if camera.isOpen {
@@ -226,7 +226,7 @@ struct Palette: View {
                 .preferredColorScheme(.dark)
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .top)))
             } else if !s.expanded {
-            // 3. Shrunk HUD pill (matches Skydive's sleek translucent `Listening [■]` pill below the orb)
+            // 3. Shrunk HUD pill (sleek translucent `Listening [■]` pill below the orb)
                 if let label = pillLabel {
                     HStack(spacing: 8) {
                         if s.handsFree && !s.busy {
@@ -674,6 +674,7 @@ final class Panel: NSPanel {
     var item: NSStatusItem!
     var popover: NSPopover!
     let onboarding = OnboardingController()
+    let liveControls = LiveSessionControlMonitor()
     var hotkey: EventHotKeyRef?
     private var positioned = false
     private var anchorCenterX: CGFloat = 0
@@ -800,6 +801,12 @@ final class Panel: NSPanel {
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
         ]
         InstallEventHandler(GetApplicationEventTarget(), {_, eventRef, _ in
+            var keyID = EventHotKeyID()
+            guard let eventRef,
+                  GetEventParameter(eventRef, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &keyID) == noErr,
+                  keyID.signature == 0x424c5545 else {
+                return OSStatus(eventNotHandledErr)
+            }
             let kind = GetEventKind(eventRef)
             DispatchQueue.main.async {
                 guard let del = NSApp.delegate as? Delegate else {return}
@@ -810,6 +817,23 @@ final class Panel: NSPanel {
         }, 2, &specs, nil, nil)
         let result = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), EventHotKeyID(signature: 0x424c5545, id: 1), GetApplicationEventTarget(), 0, &hotkey)
         if result != noErr {s.status = "Shortcut unavailable. Use the menu bar icon."}
+
+        liveControls.onSignal = { [weak self] sig in
+            guard let self else { return }
+            switch sig {
+            case .pauseInput: self.s.pauseInputOnly()
+            case .resumeInput: self.s.resumeInputOnly()
+            case .emergencyStop: self.s.emergencyStop()
+            case .manualTakeover: self.s.handleLiveTakeoverStart()
+            case .manualHandoff: self.s.handleLiveTakeoverHandoff()
+            }
+        }
+        s.onActivateTakeoverTap = { [weak self] active in
+            guard let self else { return }
+            if active { self.liveControls.startTakeoverTap() }
+            else { self.liveControls.stopTakeoverTap() }
+        }
+        liveControls.startGlobalHotkeysAndObservers()
 
         // Launch right into the sleek shrunk floating Blueski logo orb below the notch.
         s.expanded = false
@@ -944,6 +968,7 @@ final class Panel: NSPanel {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        liveControls.stopGlobalHotkeysAndObservers()
         Events.releaseAllModifiers()
         s.stop()
         WarmLocalSTTServer.shared.stop()

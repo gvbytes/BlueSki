@@ -145,7 +145,7 @@ import AppKit
                 && page["isError"] as? Bool == false
         }.value
         precondition(passed && seen == 8)
-        // Skydive/Mainplane continuous WebSocket + zero-reasoning + prefix-cache protocol verification
+        // Continuous WebSocket + zero-reasoning + prefix-cache protocol verification
         let wsFrameData = try OpenAIResponsesSocket.buildRequestFrame(
             model:"gpt-4o",
             instructions:FastActionDSL.systemPrompt,

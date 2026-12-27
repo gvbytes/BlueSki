@@ -170,11 +170,11 @@ struct Goal {
     var partialTypedPrefix = ""
     var pausedQuestionMode = false
     var pausedGoalSummary = ""
+    static let maxActionSteps = 200
     mutating func record(_ move:Decision, in view:Observation) throws {
-        guard history.count < 16 else {throw AgentError.limit}
+        guard history.count < Self.maxActionSteps else {throw AgentError.limit}
         let key = view.app+"|"+view.title+"|"+view.url+"|"+move.signature
-        if move.action == "key", ["left","up","down","right"].contains(move.argument.lowercased()),
-           let grid = view.rawGrid, let window = view.captureID {
+        if let grid = view.rawGrid, let window = view.captureID {
             let identity = key + "|" + String(window)
             if let previous = arrowFrames[identity], FrameGate.diff(before:previous, after:grid) == nil {
                 throw AgentError.repeated
@@ -192,7 +192,7 @@ enum AgentError:LocalizedError {
     case limit,repeated,badTarget,changed,noWindow,invalid,unavailable
     var errorDescription:String? {
         switch self {
-        case .limit:return "Paused after sixteen actions. Check the result before continuing."
+        case .limit:return "Paused after \(Goal.maxActionSteps) actions. Check the result before continuing."
         case .repeated:return "I couldn’t verify progress, so I stopped before repeating the action."
         case .badTarget:return "I couldn’t match that control. Try Show controls."
         case .changed:return "The window changed while I was thinking. Try again."
@@ -234,7 +234,7 @@ enum Planner {
         let isFrontier = provider.backend != .apple
         var actions = ["open","visit","key","scroll","wait","search","answer","clarify"]
         if !view.labels.isEmpty {actions += ["point","click"]}
-        if hasSpatial {actions += ["click_xy","double_click_xy","right_click_xy","drag"]}
+        if hasSpatial {actions += ["click_xy","double_click_xy","right_click_xy","drag","path"]}
         if hasSpatial && isFrontier {
             actions += ["annotate_box","annotate_circle","annotate_line","annotate_label"]
             if PointerLaneClient.isConfigured {actions.append("point_target")}
@@ -262,14 +262,14 @@ enum Planner {
         let hasSpatial = view.image != nil || !view.screenTexts.isEmpty
         let isFrontier = provider.backend != .apple
         let somNote = view.annotated
-            ? "The screenshot has cyan numbered badges [1], [2], ... matching Numbered controls plus 200/400/600/800 coordinate grid lines."
+            ? "The screenshot has cyan numbered badges [1], [2], ... matching Numbered controls, a fine 100-unit precision coordinate grid with labeled (x,y) intersections every 200 units, a green reticle at the current pointer, and magenta vertex pins marking exact corners/endpoints of strokes you already drew."
             : (!view.screenTexts.isEmpty ? "Use the exact @(x,y) coordinates from Visible screen text or Numbered controls." : "")
         let coordGuidance:String
         if hasSpatial {
             if isFrontier {
                 coordGuidance = """
                 click_xy, double_click_xy, right_click_xy: click a visible element using normalized 0..1000 window coordinates as x,y (0,0 top-left, 1000,1000 bottom-right). Prefer click by integer ID when a matching control is listed; use click_xy when targeting visible screen text, canvas points, or visual icons. \(somNote)
-                drag: click-and-drag across canvases, drawing tools, sliders, or selections using "x1,y1->x2,y2" (or "x1,y1->x2,y2|shift" to hold Shift for exact circles/squares, or "|alt" / "|shift+alt" for center-out drawing). Stop the batch right after drag so Blueski can verify canvas pixel changes.
+                drag: click-and-drag across canvases, drawing tools, sliders, or selections using "x1,y1->x2,y2" (or "x1,y1->x2,y2|shift" to hold Shift for exact circles/squares, or "|alt" / "|shift+alt" for center-out drawing). path: continuous multi-vertex stroke "x1,y1->x2,y2->x3,y3" without lifting the mouse. When aligning multiple shapes/lines on a canvas, ALWAYS reuse exact corner/midpoint coordinates from `spatial_anchors:` and magenta vertex pins so lines meet cleanly at vertices and doors/edges sit flush on baselines. Stop the batch right after drag/path so Blueski can verify canvas pixel changes.
                 """
             } else {
                 coordGuidance = "click_xy, double_click_xy, right_click_xy: click a visible element using normalized 0..1000 window coordinates as x,y (0,0 top-left, 1000,1000 bottom-right). drag: drag between coordinates as x1,y1->x2,y2 (optional |shift). Prefer click by integer ID when a matching control is listed; use click_xy when targeting visible screen text or visual icons. \(somNote)"
@@ -334,7 +334,13 @@ enum Planner {
     }
 
     static func decideBatch(_ goal:Goal, view:Observation, provider:ModelConfig = ModelConfig(), bundleID:String? = nil, privateSession:Bool = false) async throws -> PlanBatch {
-        let (system, context, actions) = buildPrompt(goal, view:view, provider:provider, bundleID:bundleID, privateSession:privateSession)
+        let (baseSystem, context, actions) = buildPrompt(goal, view:view, provider:provider, bundleID:bundleID, privateSession:privateSession)
+        let initialDecision = await ThinkingPolicy.resolveInitial(request: goal.request)
+        let frictionEscalated = (goal.recoveryNudges > 0 || goal.staleReplans > 0) && ThinkingMode.selected == .adaptive
+        let thinkingLevel: ThinkingLevel = frictionEscalated ? .deep : initialDecision.level
+        let silentAction = OutputBudget.wantsSilentAction(request: goal.request, pausedQuestionMode: goal.pausedQuestionMode)
+        let maxTokens = OutputBudget.maxOutputTokens(silentAction: silentAction, thinkingLevel: thinkingLevel, lineDSL: false)
+        let system = baseSystem + ThinkingPolicy.promptDirective(level: thinkingLevel) + OutputBudget.promptDirective(silentAction: silentAction)
 
         if provider.backend.isSubscriptionCLI {
             let needRead = HarnessRuntime.shouldForceAgyReadFile(
@@ -349,12 +355,13 @@ enum Planner {
                 context:context,
                 actions:actions,
                 image:view.image,
-                requireImageRead:needRead
+                requireImageRead:needRead,
+                thinkingLevel:thinkingLevel
             )
             return try ModelConfig.parseBatch(text:text, actions:actions)
         }
         if provider.backend != .apple {
-            let request = try provider.payload(system:system,context:context,actions:actions,image:view.image)
+            let request = try provider.payload(system:system,context:context,actions:actions,image:view.image,thinkingLevel:thinkingLevel,maxOutputTokens:maxTokens)
             return try provider.parseBatch(await provider.send(request),actions:actions)
         }
         #if canImport(FoundationModels)
@@ -438,6 +445,10 @@ enum Planner {
             guard (view.image != nil || !view.screenTexts.isEmpty) else {throw AgentError.badTarget}
             guard let spec = Command.parseDragSpec(arg) else {throw AgentError.invalid}
             return .dragXY(from:spec.from, to:spec.to, modifiers:spec.modifiers)
+        case "path":
+            guard (view.image != nil || !view.screenTexts.isEmpty) else {throw AgentError.badTarget}
+            guard let spec = SpatialAnchorLedger.parsePathSpec(arg) else {throw AgentError.invalid}
+            return .pathXY(points:spec.points, modifiers:spec.modifiers)
         case "type":
             let payload = view.readingPrompt ? d.argument : arg
             guard !arg.isEmpty, payload.count <= 1200,!payload.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) else {throw AgentError.invalid}
@@ -491,7 +502,7 @@ enum Planner {
     }
 }
 
-/// Token-budgeted rolling conversation memory (inspired by AnyDive pilot/memory.js):
+/// Token-budgeted rolling conversation memory:
 /// keeps up to 24 recent turns within 12,000 characters and folds older overflow turns
 /// into compact `[request -> answer]` summary entries instead of dropping context abruptly.
 struct ConversationMemory: Sendable {

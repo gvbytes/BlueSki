@@ -67,7 +67,7 @@ import SwiftUI
                             if !cached.ocr.isEmpty {
                                 contextText = cached.ocr.prefix(40).map{$0.text}.joined(separator:" | ")
                             }
-                        } else if let img = try? await WindowReader.capture(app.processIdentifier, maxEdge:800) {
+                        } else if let img = try? await WindowReader.capture(app.processIdentifier, maxEdge:1280) {
                             contextImage = img
                         }
                     }
@@ -123,7 +123,7 @@ import SwiftUI
         }
     }
 
-    /// Skydive-style Live Camera Vision workflow: opens the mirrored viewfinder HUD below the orb,
+    /// Live Camera Vision workflow: opens the mirrored viewfinder HUD below the orb,
     /// snaps a crisp un-mirrored photo of the user's diary/notebook/object, closes the camera LED immediately,
     /// and hands the image to Blueski's multimodal agent to read & autonomously execute all safe tasks.
     func beginCameraGoal(_ request:String, existingImage:CGImage? = nil) {
@@ -172,6 +172,8 @@ import SwiftUI
         clearPausedGoal()
         help = false; clear();forget();text = "";steps = []
         ActionJournal.shared.beginTask(command:request, priorBundleID:target?.bundleIdentifier, priorAppName:name)
+        TimeTravelUndoManager.shared.beginTask(priorBundleID:target?.bundleIdentifier, priorAppName:name)
+        SpatialAnchorLedger.shared.reset()
         var newGoal = Goal(request:request, previous:privateSession ? [] : conversationMemory.contextItems)
         newGoal.enforceVisiblePassage = !unleashed
         newGoal.taskContextBlock = privateSession ? "" : taskContext.promptBlock()
@@ -209,7 +211,120 @@ import SwiftUI
         startPlanner()
     }
 
+    /// System-1 Fast Hand (~300–450 ms, $0, zero thinking) -> seamless fallback to deep brain (`beginGoal`).
+    /// Resolves spoken slips & single-step clicks/shortcuts locally before waking up Antigravity/Codex/Claude.
+    func beginFastHandOrGoal(_ request: String, asrNote: String?) {
+        guard provider.ready else { status = AgentError.unavailable.localizedDescription; return }
+        let token = generation
+        let targetApp = target
+        let appName = name
+        let host = activeHost
+        busy = true
+        status = "Fast reflex…"
+
+        run = Task { @MainActor [weak self] in
+            guard let self, self.generation == token, !Task.isCancelled else { return }
+            let cached = targetApp.flatMap { self.freshCache(pid: $0.processIdentifier, maxAge: 3.0) }
+            let liveControls = cached?.controls ?? self.controls
+            let liveOCR = cached?.ocr ?? []
+            let redact = !self.unleashed
+            let indexedControls = liveControls.prefix(35).enumerated().map { idx, c in
+                (id: idx + 1, label: redact ? SecretRedactor.redact(c.label) : c.label, x: c.normX, y: c.normY)
+            }
+            let indexedOCR = liveOCR.prefix(20).filter { !$0.redactedSecret && !$0.flaggedInjection }.map {
+                (text: $0.text, x: $0.normX, y: $0.normY)
+            }
+
+            let outcome = await FastHandRouter.tryRoute(
+                request: request,
+                asrUncertainty: asrNote,
+                appName: appName,
+                browserHost: host,
+                controls: indexedControls,
+                ocr: indexedOCR
+            )
+            guard self.generation == token, !Task.isCancelled else { return }
+
+            switch outcome {
+            case .action(let move):
+                // Hard anti-hallucination grounding check: a text-only 3B model must NEVER click an unrelated control
+                // (e.g., clicking Spotify's "Search" bar when the user said "Create a new tab").
+                if move.action == "click" {
+                    guard let id = Int(move.argument.trimmingCharacters(in: .whitespacesAndNewlines)),
+                          id >= 1, id <= liveControls.count,
+                          OSActionGraph.isControlGrounded(request: request, controlLabel: liveControls[id - 1].label) else {
+                        self.busy = false
+                        self.beginGoal(request)
+                        return
+                    }
+                }
+                let obs = Observation(
+                    app: appName,
+                    title: targetApp?.localizedName ?? "",
+                    url: host.isEmpty ? "" : "https://\(host)",
+                    labels: liveControls.map(\.label),
+                    controlCoords: liveControls.map { ($0.normX, $0.normY) },
+                    screenTexts: liveOCR,
+                    image: nil,
+                    rawImage: cached?.image,
+                    text: "",
+                    rawGrid: nil,
+                    injectionSnippets: redact ? liveOCR.filter(\.flaggedInjection).map(\.text) : []
+                )
+                if let cmd = try? Planner.command(move, view: obs) {
+                    self.controls = liveControls
+                    let allowWeb = InputTarget.prefersWebAreaTyping(bundleID: targetApp?.bundleIdentifier, name: appName)
+                    let res = await self.performWithSafetyGate(
+                        cmd,
+                        move: move,
+                        userRequest: request,
+                        observed: obs,
+                        allowWebAreaTyping: allowWeb,
+                        receiptSeq: 1
+                    )
+                    guard self.generation == token, !Task.isCancelled else { return }
+                    if self.pending != nil || res.receipt.pausedForConfirm {
+                        self.busy = false
+                        self.resumeVoice()
+                        return
+                    }
+                    if res.ok {
+                        self.lastASRUncertaintyNote = nil
+                        self.endGoal("Fast reflex\(self.elapsedTag())", response: nil, remember: true, badge: .executed)
+                        return
+                    }
+                }
+                // Fast action didn't apply cleanly — escalate transparently to primary brain.
+                self.busy = false
+                self.beginGoal(request)
+
+            case .rewrite(let clean):
+                self.busy = false
+                self.beginGoal(clean)
+
+            case .escalate:
+                self.busy = false
+                self.beginGoal(request)
+            }
+        }
+    }
+
     func startPlanner() {
+        // Dual-Cortex dispatch: route fast visual GUI tasks to a zero-thinking Motor Cortex (~300–500 ms)
+        // when configured alongside a slower thinking Reasoning Cortex (Antigravity / Codex / Claude Code).
+        if decide == nil,
+           Self.continuousFastLoop,
+           goal?.pausedQuestionMode != true {
+            let decision = DualCortexRouter.route(request: goal?.request ?? lastSubmitted, primary: provider)
+            if decision.usingMotorOverride && ContinuousLoopConfig.supportsLineLoop(decision.activeConfig) {
+                runContinuousGoal(overrideConfig: decision.activeConfig, allowMotorEscalation: true)
+                return
+            }
+        }
+        startPrimaryReasoningPlanner()
+    }
+
+    func startPrimaryReasoningPlanner() {
         if (provider.backend == .codexCLI || provider.usesLiveMultimodal) && decide == nil {
             if provider.usesGeminiLive && !liveAudioActive && ContinuousLoopConfig.supportsLineLoop(provider) && Self.continuousFastLoop {
                 runContinuousGoal()
@@ -236,6 +351,7 @@ import SwiftUI
         }
         if !wasPausedQuestion {
             _ = ActionJournal.shared.finishTask()
+            LiveSteeringBus.shared.clear()
         }
         pauseVoice()
         verificationState = badge
@@ -324,7 +440,7 @@ import SwiftUI
         }
         var ocrItems:[ScreenText] = (canSee && preCapturedImage == nil) ? (cached?.ocr ?? []) : []
         if canSee && rawImage == nil && (allowImage || ocrItems.isEmpty) {
-            rawImage = try? await WindowReader.capture(pid, maxEdge:detailed ? 1600 : 800)
+            rawImage = try? await WindowReader.capture(pid, maxEdge:detailed ? 1600 : 1280)
         }
         let ocrTask:Task<[ScreenText],Never>? = (canSee && ocrItems.isEmpty && rawImage != nil)
             ? Task.detached(priority:.userInitiated) { [img = rawImage!] in WindowReader.recognizeWithCoords(img,detailed:detailed) }
@@ -360,14 +476,30 @@ import SwiftUI
             view.rawGrid = rawGrid
             view.captureID = id
             let blocked = self.unleashed ? [] : ocrItems.filter { $0.redactedSecret || $0.flaggedInjection }.map(\.normBox)
+            SpatialAnchorLedger.shared.bindContext(windowID: id, url: page.url?.absoluteString ?? activeHost)
+            let curPointerNorm: NormalizedPoint? = window.flatMap(frameOf).flatMap { b in
+                let nx = min(1000, max(0, Int(((pointer.x - b.minX) / max(1, b.width) * 1000.0).rounded())))
+                let ny = min(1000, max(0, Int(((pointer.y - b.minY) / max(1, b.height) * 1000.0).rounded())))
+                return NormalizedPoint(x: nx, y: ny)
+            }
             if annotate && !detailed {
                 let boxes = found.prefix(45).enumerated().map { idx, c in
                     MarkBox(index:idx+1, minX:c.normBox.minX, minY:c.normBox.minY, width:c.normBox.width, height:c.normBox.height)
                 }
-                view.image = WindowReader.annotate(rawImage, marks:boxes, showGrid:true, blockedNormRects:blocked)
+                view.image = WindowReader.annotate(
+                    rawImage,
+                    marks:boxes,
+                    showGrid:true,
+                    blockedNormRects:blocked,
+                    pointerNorm:curPointerNorm,
+                    anchorPins:SpatialAnchorLedger.shared.visualPins()
+                )
                 view.annotated = true
             } else {
                 view.image = blocked.isEmpty ? rawImage : WindowReader.annotate(rawImage, marks:[], showGrid:false, blockedNormRects:blocked)
+            }
+            if let anchorNote = SpatialAnchorLedger.shared.promptBlock() {
+                view.text = view.text.isEmpty ? anchorNote : (view.text + "\n" + anchorNote)
             }
         }
         if let pageURL = page.url {
@@ -386,15 +518,18 @@ import SwiftUI
     func runCodexLiveGoal(cameraImage:CGImage? = nil, useGeminiLive:Bool = false) {
         guard let task = goal else {return}
         busy = true
-        let engineLabel = useGeminiLive ? "Gemini Live" : "Codex"
+        let baseEngine = useGeminiLive ? "Gemini Live" : "Codex"
         let modeSnapshot = executionMode
         let tRunStart = ProcessInfo.processInfo.systemUptime
-        status = cameraImage != nil ? "\(engineLabel) · reading your camera image…" : "\(engineLabel) · looking at "+name+"…"
+        status = cameraImage != nil ? "\(baseEngine) · reading your camera image…" : "\(baseEngine) · looking at "+name+"…"
         let token = generation
         if handsFree {resumeVoice(interrupt:true)}
 
         run = Task {
             do {
+                let thinkingDecision = await ThinkingPolicy.resolveInitial(request: task.request)
+                let thinkingLevel = thinkingDecision.level
+                let engineLabel = "\(baseEngine) · \(ThinkingPolicy.hudBadge(level: thinkingLevel, trigger: thinkingDecision.trigger))"
                 if Self.continuousFastLoop {
                     self.refreshLiveScreenFeedIfAllowed()
                 }
@@ -434,8 +569,15 @@ import SwiftUI
                     : ""
                 let ctxPrefix = task.taskContextBlock.isEmpty ? "" : "Persistent task context:\n\(task.taskContextBlock)\n"
                 let appNoteBlock = AppNotesStore.shared.promptBlock(forBundleID:target?.bundleIdentifier, privateSession:privateSession)
+                let avoidedNote = (!privateSession ? TimeTravelUndoManager.shared.avoidedPromptNote(forBundleID:target?.bundleIdentifier) : nil)
+                    .map { "\n\($0)" } ?? ""
+                let episodicNote = (!privateSession ? EpisodicRingBuffer.shared.metadataSummary(pid:target?.processIdentifier) : nil)
+                    .map { "\n\($0)" } ?? ""
+                let speedNote = ThinkingPolicy.promptDirective(level: thinkingLevel)
+                let silentAction = OutputBudget.wantsSilentAction(request: task.request, pausedQuestionMode: task.pausedQuestionMode)
+                let outputNote = OutputBudget.promptDirective(silentAction: silentAction)
                 let startPrompt = """
-                \(modePrefix)\(cameraPrefix)\(onsetNote)\(partialNote)\(ctxPrefix)User request: \(task.request.prefix(650))\(appNoteBlock)
+                \(modePrefix)\(cameraPrefix)\(onsetNote)\(partialNote)\(ctxPrefix)User request: \(task.request.prefix(650))\(appNoteBlock)\(avoidedNote)\(episodicNote)\(speedNote)\(outputNote)
                 \(initView.evidence(maxControls:45))
                 """
                 let modelID = provider.effectiveModel
@@ -474,9 +616,25 @@ import SwiftUI
                     }
                 }
                 let canLearn = modeSnapshot == .drive && task.localLaunchMs == nil && cameraImage == nil && !privateSession && !VisualIntent.copyPrompt(task.request) && !Planner.isPureQuestion(task.request) && !Planner.isLocateQuery(task.request) && !Command.isGenerativeWrite(task.request) && !Command.isContextDependent(task.request)
+                let isContinuousLive = !task.pausedQuestionMode && ReactiveAutopilot.isContinuousTask(task.request)
                 let state = CodexTurnState(found:initFound, window:initWindow, view:initView, reflexEligible:canLearn, rawImage:initView.rawImage ?? initView.image, rawGrid:initView.rawGrid)
                 let watch = WindowWatch()
-                defer {watch.stop()}
+                defer {
+                    watch.stop()
+                    if !self.busy && self.goal == nil {
+                        LiveExecutionHUD.shared.hide()
+                    }
+                }
+                LiveExecutionHUD.shared.update(
+                    phase: .thinking,
+                    engine: engineLabel,
+                    headline: isContinuousLive ? "Starting live session…" : "Thinking…",
+                    detail: isContinuousLive ? "Touch mouse or press F10 / Esc to stop" : "",
+                    step: 1,
+                    continuous: isContinuousLive,
+                    obsMs: observeMs,
+                    anchorWindowTopLeft: initWindow.flatMap { frameOf($0) }
+                )
                 if cameraImage == nil {watch.start(self,view:initView)}
                 var refreshCount = 0
                 let reflexApp = name
@@ -601,6 +759,16 @@ import SwiftUI
                             _ = try? session.goal?.record(move, in:state.view)
                             let stepNum = session.goal?.history.count ?? state.round
                             session.status = "Step \(stepNum) · \(note.isEmpty ? move.action : note)"
+                            LiveExecutionHUD.shared.update(
+                                phase: .acting,
+                                engine: engineLabel,
+                                headline: note.isEmpty ? "\(move.action) \(move.argument.prefix(28))" : String(note.prefix(56)),
+                                detail: "\(move.action) \(move.argument.prefix(36))",
+                                step: stepNum,
+                                continuous: isContinuousLive,
+                                actMs: state.totalDispatchMs > 0 ? state.totalDispatchMs / max(1, stepNum) : nil,
+                                anchorWindowTopLeft: state.window.flatMap { frameOf($0) }
+                            )
                             let allowWebTyping = InputTarget.prefersWebAreaTyping(bundleID:session.target?.bundleIdentifier, name:session.name) || idx > 0
                             let stepGate = await session.performWithSafetyGate(
                                 command,
@@ -681,12 +849,16 @@ import SwiftUI
                                 skippedSteps = Array(batchSteps.dropFirst(idx + 1))
                                 break
                             }
+                            if case .pathXY = command {
+                                skippedSteps = Array(batchSteps.dropFirst(idx + 1))
+                                break
+                            }
                             if idx + 1 < batchSteps.count {
                                 try? await Task.sleep(nanoseconds:18_000_000)
                             }
                         }
 
-                        // OpenSky + Freefall observe-then-conclude loop:
+                        // Observe-then-conclude loop:
                         // Wait on FrameGate using unannotated rawGrid, then pass reaction.image directly into
                         // captureObservation so we NEVER do a duplicate ScreenCaptureKit capture!
                         session.refresh()
@@ -700,20 +872,61 @@ import SwiftUI
                             if Session.continuousFastLoop, LiveScreenFeed.shared.isStreaming, LiveScreenFeed.shared.latestSequence > 0, let curBID = session.target?.bundleIdentifier {
                                 LiveScreenFeed.shared.markActionDispatched(quietPeriodMs: ContinuousLoopConfig.defaultQuietPeriodMs)
                                 let seqBefore = LiveScreenFeed.shared.latestSequence
-                                if let settled = await LiveScreenFeed.shared.awaitSettledFrame(pid:targetPID, bundleID:curBID, afterSequence:seqBefore, maxWaitMs:changedScreen ? 220 : 120, maxEdge:800) {
+                                if let settled = await LiveScreenFeed.shared.awaitSettledFrame(pid:targetPID, bundleID:curBID, afterSequence:seqBefore, maxWaitMs:changedScreen ? 220 : 120, maxEdge:1280) {
                                     let changed = settled.sequence > seqBefore
                                     reaction = (settled.image, changed ? settled.change : nil, LiveScreenFeed.shared.currentTelemetry.lastQuietWaitMs)
                                 } else if changedScreen {
-                                    reaction = await FrameGate.waitForReaction(pid:targetPID, beforeImage:state.lastRawImage, beforeGrid:state.lastRawGrid, maxWaitMs:240, maxEdge:800)
+                                    reaction = await FrameGate.waitForReaction(pid:targetPID, beforeImage:state.lastRawImage, beforeGrid:state.lastRawGrid, maxWaitMs:240, maxEdge:1280)
                                 }
                             } else {
-                                reaction = await FrameGate.waitForReaction(pid:targetPID, beforeImage:state.lastRawImage, beforeGrid:state.lastRawGrid, maxWaitMs:changedScreen ? 260 : 140, maxEdge:800)
+                                reaction = await FrameGate.waitForReaction(pid:targetPID, beforeImage:state.lastRawImage, beforeGrid:state.lastRawGrid, maxWaitMs:changedScreen ? 260 : 140, maxEdge:1280)
                             }
                         }
                         if let reaction {
                             state.totalSettleMs += reaction.waitMs
                             if reaction.change != nil {state.sawPixelChange = true}
                         }
+                        // On continuous turn-based tasks (e.g. games), wait briefly locally ($0) after our move
+                        // lands so the opponent's instant reply is already on screen — avoids burning extra poll calls!
+                        let movedBoard = executedSlice.contains { ["drag","click_xy","click"].contains($0.action) }
+                        if isContinuousLive, movedBoard, allSucceeded, session.visionEnabled,
+                           let targetPID = reactionPID, let curBID = session.target?.bundleIdentifier {
+                            let postMoveImg = reaction?.image
+                            let postMoveGrid = postMoveImg.flatMap { FrameGate.sample($0) }
+                            let postSeq = LiveScreenFeed.shared.latestSequence
+                            let curWinID = WindowReader.firstWindow(targetPID)
+                            let oppWait = await ReactiveAutopilot.awaitVisualEvent(
+                                pid: targetPID,
+                                bundleID: curBID,
+                                windowID: curWinID,
+                                baselineGrid: postMoveGrid,
+                                afterSequence: postSeq,
+                                timeoutMs: 2200,
+                                maxEdge: ReactiveAutopilot.fastContinuousMaxEdge
+                            ) { sec in
+                                LiveExecutionHUD.shared.update(
+                                    phase: .watching,
+                                    engine: engineLabel,
+                                    headline: "Watching for reply… \(sec)s ($0)",
+                                    step: state.round,
+                                    continuous: true,
+                                    anchorWindowTopLeft: state.window.flatMap { frameOf($0) }
+                                )
+                            }
+                            if case .changed(let f, let img, let ch, let wMs) = oppWait {
+                                reaction = (img ?? f?.image ?? reaction?.image, ch, (reaction?.waitMs ?? 0) + wMs)
+                                state.totalSettleMs += wMs
+                                state.sawPixelChange = true
+                            }
+                        }
+                        LiveExecutionHUD.shared.update(
+                            phase: .thinking,
+                            engine: engineLabel,
+                            headline: isContinuousLive ? "Planning next move…" : "Thinking…",
+                            step: state.round + 1,
+                            continuous: isContinuousLive,
+                            anchorWindowTopLeft: state.window.flatMap { frameOf($0) }
+                        )
                         session.refresh()
                         let reusableImg:CGImage? = (reactionPID != nil && session.target?.processIdentifier == reactionPID) ? reaction?.image : nil
                         let updated = try? await session.captureObservation(useCache:false, annotate:true, allowImage:true, preCapturedImage:reusableImg)
@@ -754,6 +967,8 @@ import SwiftUI
                         let partialNote = (session.goal?.partialTypedPrefix.isEmpty == false)
                             ? "\nPartial typing receipt on screen: \"\(session.goal?.partialTypedPrefix ?? "")\"."
                             : ""
+                        let liveSteeringNote = LiveSteeringBus.formatForPrompt(LiveSteeringBus.shared.drain(forGeneration: token))
+                            .map { "\n" + $0 } ?? ""
                         if let updated {
                             let visualInput = executedSlice.contains { ["type","key","click","click_xy","double_click_xy","right_click_xy"].contains($0.action) }
                             let gridsMatch:Bool = {
@@ -762,14 +977,14 @@ import SwiftUI
                                 return FrameGate.diff(before:b, after:a) == nil
                             }()
                             let unchangedFrame = !changedScreen && !visualInput && reaction?.change == nil && gridsMatch && state.lastSentHadImage && updated.view.captureID != nil && state.lastSentWindowID == updated.view.captureID && !onlyHUD
-                            let text = "\(feedback)\(partialNote)\(unchangedFrame ? "\n(Screen unchanged since previous frame.)" : "")\n\(updated.view.evidence(maxControls:45))"
+                            let text = "\(feedback)\(partialNote)\(liveSteeringNote)\(unchangedFrame ? "\n(Screen unchanged since previous frame.)" : "")\n\(updated.view.evidence(maxControls:45))"
                             if !unchangedFrame {
                                 state.lastSentWindowID = updated.view.captureID
                                 state.lastSentHadImage = updated.view.image != nil
                             }
                             return CodexAppServer.ToolOutcome(success:allSucceeded, text:text, image:unchangedFrame ? nil : updated.view.image, done:false)
                         }
-                        return CodexAppServer.ToolOutcome(success:allSucceeded, text:feedback + partialNote, image:nil, done:false)
+                        return CodexAppServer.ToolOutcome(success:allSucceeded, text:feedback + partialNote + liveSteeringNote, image:nil, done:false)
                     }
                     return await runOnMain()
                 }
@@ -815,6 +1030,23 @@ import SwiftUI
                         if opensExternal {session.ownLaunch = true}
                         defer {if opensExternal {session.ownLaunch = false}}
                         do {
+                            // Capture reversible time-travel checkpoints before mutating files or clipboard.
+                            if opLower == "write_text", !req.path.isEmpty,
+                               let resolved = try? MacTools.resolveSafePath(req.path, unleashed: session.unleashed) {
+                                TimeTravelUndoManager.shared.snapshotFileBeforeWrite(
+                                    path: resolved.path,
+                                    actionSignature: "write_text \(resolved.lastPathComponent)",
+                                    appBundleID: session.target?.bundleIdentifier
+                                )
+                            } else if opLower == "clipboard_write" {
+                                let prevClip = NSPasteboard.general.string(forType: .string)
+                                let safePrev = prevClip.flatMap { ReflexEngine.containsSensitiveText($0) ? nil : $0 }
+                                TimeTravelUndoManager.shared.record(
+                                    actionSignature: "clipboard_write",
+                                    appBundleID: session.target?.bundleIdentifier,
+                                    kind: .clipboardReplaced(previousString: safePrev)
+                                )
+                            }
                             let res = try await MacTools.runToolCall(args:args, targetPID:session.target?.processIdentifier, mode:modeSnapshot.allowsChanges ? session.executionMode : modeSnapshot)
                             guard session.generation == token else {
                                 return CodexAppServer.ToolOutcome(success:false, text:"Cancelled.", image:nil)
@@ -831,7 +1063,9 @@ import SwiftUI
                             state.lastRawImage = nil
                             state.lastRawGrid = nil
                             session.status = res.summary
-                            return CodexAppServer.ToolOutcome(success:true, text:res.summary, image:nil, done:false)
+                            let steerAddon = LiveSteeringBus.formatForPrompt(LiveSteeringBus.shared.drain(forGeneration: token))
+                                .map { "\n" + $0 } ?? ""
+                            return CodexAppServer.ToolOutcome(success:true, text:res.summary + steerAddon, image:nil, done:false)
                         } catch {
                             let msg = SecretRedactor.redact(error.localizedDescription, extraSecrets:[configSnapshot.secret])
                             state.hadFailures = true
@@ -889,6 +1123,8 @@ import SwiftUI
                         prompt:startPrompt,
                         image:initView.image,
                         cameraImage:cameraImage,
+                        thinkingLevel:thinkingLevel,
+                        silentActionMode:silentAction,
                         onDelta:deltaHandler,
                         onToolCall:desktopHandler,
                         onFilesCall:filesHandler,
@@ -932,7 +1168,7 @@ import SwiftUI
                 guard token == generation else {return}
 
                 // v2.3 Real-Time Verification Pipeline:
-                // 1) ALWAYS run synchronous 0 ms OS `appCheck` (Freefall bundle-ID identity check).
+                // 1) ALWAYS run synchronous 0 ms OS `appCheck` (bundle-ID identity check).
                 // 2) In default real-time mode (strictBlockingVerify == false), remote frontier models ALREADY inspected
                 //    the fresh post-action screenshot before replying, so we NEVER stall the user for 8 seconds!
                 //    Instead, LLM `verifyStepDone` runs asynchronously on an isolated thread strictly to gate ReflexEngine learning.
@@ -991,6 +1227,7 @@ import SwiftUI
                                 onCameraCall:cameraHandler
                             )
                         } else {
+                            let recoveryThinking: ThinkingLevel = (ThinkingMode.selected == .never) ? .off : .deep
                             (recReply, recRounds) = try await CodexAppServer.shared.runTurn(
                                 model:modelID,
                                 fastTier:useFast,
@@ -998,6 +1235,8 @@ import SwiftUI
                                 prompt:recoveryPrompt,
                                 image:state.view.image,
                                 cameraImage:nil,
+                                thinkingLevel:recoveryThinking,
+                                silentActionMode:silentAction,
                                 onDelta:deltaHandler,
                                 onToolCall:desktopHandler,
                                 onFilesCall:filesHandler,
@@ -1212,7 +1451,7 @@ import SwiftUI
                         try await Task.sleep(nanoseconds:220_000_000)
                     } else if visionEnabled, let pid = self.target?.processIdentifier, let prevImg = task.lastBeforeView?.image {
                         reactionPID = pid
-                        let rx = await FrameGate.waitForReaction(pid:pid, beforeImage:prevImg, beforeGrid:task.lastBeforeView?.rawGrid, maxWaitMs:wasVisit ? 340 : (wasDrag ? 260 : 160), maxEdge:800)
+                        let rx = await FrameGate.waitForReaction(pid:pid, beforeImage:prevImg, beforeGrid:task.lastBeforeView?.rawGrid, maxWaitMs:wasVisit ? 340 : (wasDrag ? 260 : 160), maxEdge:1280)
                         reactionImage = rx.image
                         if rx.change != nil {goal?.sawPixelChange = true}
                     } else {
@@ -1634,6 +1873,15 @@ import SwiftUI
                         }
                         return .replanNextRound
                     }
+                    if case .pathXY = command {
+                        goal?.reflexEligible = false
+                        if !remainingSteps.isEmpty {
+                            goal?.hasUnfinishedTruncation = true
+                            let rem = remainingSteps.map { "\($0.action) \($0.argument)" }.joined(separator: "; ")
+                            goal?.recoveryHint = "Stopped batch after path stroke to inspect canvas changes; continue remaining steps: \(rem)"
+                        }
+                        return .replanNextRound
+                    }
                     return .continueBatch
                 }
 
@@ -1656,7 +1904,13 @@ import SwiftUI
                     status = sawPixels
                         ? "\(brainLabel) · streaming actions…"
                         : "\(brainLabel) · streaming plan…"
-                    let (sysPrompt, ctxPrompt, allowed) = Planner.buildPrompt(currentTask, view: view, provider: provider, bundleID: app.bundleIdentifier, privateSession: privateSession)
+                    let (baseSysPrompt, ctxPrompt, allowed) = Planner.buildPrompt(currentTask, view: view, provider: provider, bundleID: app.bundleIdentifier, privateSession: privateSession)
+                    let streamDecision = await ThinkingPolicy.resolveInitial(request: currentTask.request)
+                    let frictionHit = (currentTask.recoveryNudges > 0 || currentTask.staleReplans > 0) && ThinkingMode.selected == .adaptive
+                    let streamThinkingLevel: ThinkingLevel = frictionHit ? .deep : streamDecision.level
+                    let silentAction = OutputBudget.wantsSilentAction(request: currentTask.request, pausedQuestionMode: currentTask.pausedQuestionMode)
+                    let streamMaxTokens = OutputBudget.maxOutputTokens(silentAction: silentAction, thinkingLevel: streamThinkingLevel, lineDSL: false)
+                    let sysPrompt = baseSysPrompt + ThinkingPolicy.promptDirective(level: streamThinkingLevel) + OutputBudget.promptDirective(silentAction: silentAction)
                     var recordedFirstInfer = false
                     let streamStepHandler:@MainActor (Decision, Int) async throws -> Bool = { [self] move, idx in
                         if !recordedFirstInfer {
@@ -1684,6 +1938,7 @@ import SwiftUI
                             context: ctxPrompt,
                             actions: allowed,
                             image: view.image,
+                            thinkingLevel: streamThinkingLevel,
                             onStep: streamStepHandler
                         )
                     } else if provider.backend == .claudeCode {
@@ -1693,6 +1948,7 @@ import SwiftUI
                             context: ctxPrompt,
                             actions: allowed,
                             image: view.image,
+                            thinkingLevel: streamThinkingLevel,
                             onStep: streamStepHandler
                         )
                     } else {
@@ -1702,6 +1958,8 @@ import SwiftUI
                             context: ctxPrompt,
                             actions: allowed,
                             image: view.image,
+                            thinkingLevel: streamThinkingLevel,
+                            maxOutputTokens: streamMaxTokens,
                             onStep: streamStepHandler
                         )
                     }

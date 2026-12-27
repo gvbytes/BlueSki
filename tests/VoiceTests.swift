@@ -106,9 +106,9 @@ import CryptoKit
             check(Command.plan(keyText) == [.key(Shortcut.parse(direction)!)],"Explicit press dir maps to arrow key")
             check(VoiceTurn.decide(words,waiting:true) == .repeatPrompt,"Movement cannot approve a pending action")
         }
-        check(VoiceTurn.cleanTranscript("[BLANK_AUDIO] hello (coughing) ♪ *sighs* world") == "hello world","Strip Whisper noise artifacts like Freefall")
+        check(VoiceTurn.cleanTranscript("[BLANK_AUDIO] hello (coughing) ♪ *sighs* world") == "hello world","Strip Whisper noise artifacts")
         check(VoiceTurn.cleanTranscript("... [SILENCE] (music) ♪") == "","Discard punctuation and artifact-only noise")
-        check(WAVEncoder.cleanTranscript("[BLANK_AUDIO] ♪ (sighs) open Notes") == "open Notes","WAVEncoder matches Freefall transcript cleaning")
+        check(WAVEncoder.cleanTranscript("[BLANK_AUDIO] ♪ (sighs) open Notes") == "open Notes","WAVEncoder strips Whisper transcript artifacts")
         check(WAVEncoder.cleanTranscript("... ♪ (music)") == "","WAVEncoder discards artifact/punctuation noise")
         check(VoiceTurn.isStopCommand("Stop it!") && VoiceTurn.isStopCommand("Please halt."),"Flexible whole-utterance stop detection")
         check(!VoiceTurn.isStopCommand("Stop the video and summarize it"),"Compound utterance is not treated as abort")
@@ -370,8 +370,8 @@ import CryptoKit
         check(!blockedInGuide && s.status.contains("Guide mode"),"guide mode refuses mutating actions")
         s.executionMode = .drive
 
-        // v2.0 Pure AI-first OpenSky + Freefall execution & verification checks (zero hardcoded site/route/button rules!)
-        // 1. OpenSky observe-then-conclude guarantee: desktop & files tool schemas have NO premature done:true shortcut!
+        // v2.0 Pure AI-first execution & verification checks (zero hardcoded site/route/button rules!)
+        // 1. Observe-then-conclude guarantee: desktop & files tool schemas have NO premature done:true shortcut!
         let schemas = CodexAppServer.allDynamicToolSchemas()
         for schema in schemas {
             let props = (schema["inputSchema"] as? [String:Any])?["properties"] as? [String:Any] ?? [:]
@@ -389,13 +389,13 @@ import CryptoKit
         let truncFeedback = TaskVerifier.buildToolFeedback(summary:truncSummary, executedSummary:"Opened Google Chrome", before:observation, after:chromeBlank, pixelChange:FrameChange(normX:0, normY:0, normW:1000, normH:1000, changedFraction:0.8))
         check(truncFeedback.contains("NOT executed yet") && truncFeedback.contains("visit https://www.reddit.com/") && truncFeedback.contains("click_xy 820,65"),"truncated batch reports all skipped steps to model")
 
-        // 3. Freefall OS appCheck catches when `open "App"` did not actually bring that app forward in Drive mode (and skips in Background/Dry-run)
+        // 3. OS appCheck catches when `open "App"` did not actually bring that app forward in Drive mode (and skips in Background/Dry-run)
         check(TaskVerifier.sameApp("Chrome", front:"Google Chrome"),"sameApp matches Chrome -> Google Chrome")
         check(!TaskVerifier.sameApp("Google Chrome", front:"Finder"),"sameApp rejects Chrome -> Finder")
         check(TaskVerifier.appCheck(openedApp:"Google Chrome", frontmostApp:"Finder", background:false, dryRun:false) != nil,"appCheck flags wrong frontmost app in Drive mode")
         check(TaskVerifier.appCheck(openedApp:"Google Chrome", frontmostApp:"Finder", background:true, dryRun:false) == nil,"appCheck allows non-frontmost app in Background mode")
 
-        // 4. OpenSky unchanged-screen notice when a non-navigating action produces zero pixel/metadata reaction
+        // 4. Unchanged-screen notice when a non-navigating action produces zero pixel/metadata reaction
         let redditHome = Observation(app:"Google Chrome", title:"Reddit - Dive into anything", url:"https://www.reddit.com/", labels:["Home","Popular","Chat","Notifications"])
         let clickSummary = BatchExecutionSummary(requestedSteps:[Decision(action:"click_xy", argument:"820,65")], executedCount:1, skippedSteps:[], allSucceeded:true, changedScreen:false, openedApp:nil)
         let unchangedFeedback = TaskVerifier.buildToolFeedback(summary:clickSummary, executedSummary:"Clicked", before:redditHome, after:redditHome, pixelChange:nil)
@@ -421,7 +421,7 @@ import CryptoKit
         check(Planner.visualStatus(board,enabled:false,authorized:true).contains("off"),"disabled vision")
         check(Planner.visualStatus(visualObs,enabled:true,authorized:true).contains("image available"),"image attached")
 
-        // 5. Freefall AI step_done verifier short-circuits on OS appCheck mismatch and delegates semantic judgment to AI decider
+        // 5. AI step_done verifier short-circuits on OS appCheck mismatch and delegates semantic judgment to AI decider
         let osMismatch = await TaskVerifier.verifyStepDone(task:"Open Chrome", summary:"Opened Chrome", observation:observation, openedApp:"Google Chrome", customDecider:{_,_,_ in .verified(reason:"should not run")})
         check(osMismatch.isIncomplete && osMismatch.reason.contains("not in front"),"OS appCheck blocks completion when opened app is not frontmost")
         let aiIncomplete = await TaskVerifier.verifyStepDone(task:"Open Chrome, navigate to Reddit and open my messages", summary:"Opened messages", observation:redditHome, openedApp:"Google Chrome", customDecider:{_,_,_ in .incomplete(reason:"Screen shows Reddit homepage, not Messages.")})
@@ -525,7 +525,7 @@ import CryptoKit
         for idx in 3...6 {
             tc.recordTurn(request:"Step \(idx)", outcome:"Done \(idx)", app:"Google Chrome", host:"www.reddit.com", now:baseNow + Double(idx * 10))
         }
-        check(tc.recentTurns.count == 6 && tc.promptBlock(now:baseNow + 70).contains("Take a screenshot"),"TaskContext retains up to 6 turns like Freefall")
+        check(tc.recentTurns.count == 6 && tc.promptBlock(now:baseNow + 70).contains("Take a screenshot"),"TaskContext retains up to 6 turns")
         check(!tc.promptBlock(now:baseNow + 1900).contains("Take a screenshot"),"TaskContext expires turns after 30 minutes")
         tc.clear()
         check(tc.promptBlock().isEmpty,"TaskContext clears cleanly")
@@ -746,7 +746,7 @@ import CryptoKit
         s.endGoal("Needs attention · Codex", response:"The page alone does not complete the task. No visible words have been typed yet.", badge:.needsAttention)
         check(!s.expanded && s.toastVisible,"Short attention message uses toast instead of covering target window")
 
-        // 10f. Skydive-like VoiceCues, AudioLevelNormalizer, VoiceDrainPolicy, and ReflexEngine sensitive precheck parity
+        // 10f. VoiceCues, AudioLevelNormalizer, VoiceDrainPolicy, and ReflexEngine sensitive precheck checks
         for cue in VoiceCue.allCases {
             let wav = VoiceCues.synthesizeWAV(cue:cue)
             check(wav.count > 44 && String(decoding:wav.prefix(4), as:UTF8.self) == "RIFF" && String(decoding:wav[8..<12], as:UTF8.self) == "WAVE", "VoiceCue \(cue.rawValue) generates valid RIFF/WAVE header")
@@ -1172,7 +1172,7 @@ import CryptoKit
         check(!PanelAnchorLayout.shouldCollapseOnOutsideClick(expanded:true, busy:false, returning:false, hasAgentChannel:false, hasPendingApproval:false, cameraActive:true, sinceExpanded:0.5),"Outside click ignored while camera is open")
         check(!PanelAnchorLayout.shouldCollapseOnOutsideClick(expanded:true, busy:false, returning:false, hasAgentChannel:false, hasPendingApproval:false, cameraActive:false, sinceExpanded:0.05),"Outside click debounces same-click expansion race")
 
-        // 16. v2.7.0 Build 54 Freefall Audio Hardening, Early PTT, Pointer Snapshot & Interactions Live Tests
+        // 16. v2.7.0 Build 54 Audio Hardening, Early PTT, Pointer Snapshot & Interactions Live Tests
         // 16a. MicTapSupport discrete channel map & hardware tap format preference
         if let hw48 = AVAudioFormat(commonFormat:.pcmFormatFloat32, sampleRate:48_000, channels:1, interleaved:false),
            let node44 = AVAudioFormat(commonFormat:.pcmFormatFloat32, sampleRate:44_100, channels:1, interleaved:false) {
@@ -1392,7 +1392,7 @@ import CryptoKit
         check(Planner.isAllowedAppLaunch(requested:"Terminal", bundleID:"com.apple.Terminal", userRequest:"Open Terminal"),"Allows Terminal when explicitly requested by user")
         check(LiveIntent.source("Keep counting my fingers in FaceTime", previewOpen:false, activeApp:"FaceTime") == .window,"Dynamic activeApp window matching works without hardcoded app names")
 
-        // 20. Skydive/Mainplane Continuous Changed-Frame Buffer, Line-DSL Stream & Speech Chunk Delta
+        // 20. Continuous Changed-Frame Buffer, Line-DSL Stream & Speech Chunk Delta
         var lineExtractor = StreamingLineActionExtractor()
         check(lineExtractor.feed("mov") == [],"Partial line waits for newline")
         let firstReady = lineExtractor.feed("e 420,310\ncli")
@@ -1455,7 +1455,7 @@ import CryptoKit
             check(uSession.unleashed && uSession.autoRun && uSession.pending == nil && hit == 1,"Toggling Unleash enables full unrestricted execution and runs pending confirmation immediately")
         }
 
-        // 22. AnyDive Features: Speech-Onset Frame, HD Inspect Crop, Pause/Read-Only Q&A/Resume, Rolling Memory & DSL
+        // 22. Speech-Onset Frame, HD Inspect Crop, Pause/Read-Only Q&A/Resume, Rolling Memory & DSL
         do {
             var onsetBuf = ChangedFrameBuffer(threshold:8, minChangedFraction:0.002)
             let onsetCtx = CGContext(data:nil,width:200,height:100,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
@@ -1516,7 +1516,7 @@ import CryptoKit
             check(mem.recent.count <= mem.maxRecentTurns && !mem.olderExcerpts.isEmpty,"ConversationMemory folds overflow exchanges into summary excerpts")
         }
 
-        // 23. Benson Features: Pixel Secret Masking, Red Retry Crosshair, Scroll Flow & Speculative Draft
+        // 23. Pixel Secret Masking, Red Retry Crosshair, Scroll Flow & Speculative Draft
         do {
             let ctx = CGContext(data:nil, width:120, height:120, bitsPerComponent:8, bytesPerRow:0, space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
             ctx.setFillColor(red:1.0, green:1.0, blue:1.0, alpha:1.0)
@@ -1570,7 +1570,7 @@ import CryptoKit
             check(consumed?.rawText == "click 1\ndone Clicked" && SpeculativeEngine.shared.consumeMatchingDraft(for:"click the submit button") == nil,"SpeculativeEngine promotes exact normalized draft once cleanly")
         }
 
-        // 24. Skydive-Video Upgrades: OpenAI Realtime WebRTC, H.264/Opus SDP Preference, Two-Tier Safety Gate, & Receipts
+        // 24. Real-Time Media Upgrades: OpenAI Realtime WebRTC, H.264/Opus SDP Preference, Two-Tier Safety Gate, & Receipts
         do {
             let rtcURL = try RealtimeWebRTCProtocol.callsEndpoint(model:"gpt-realtime")
             check(rtcURL.absoluteString == "https://api.openai.com/v1/realtime/calls?model=gpt-realtime","WebRTC endpoint uses OpenAI Realtime calls API")

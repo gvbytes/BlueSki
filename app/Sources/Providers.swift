@@ -158,7 +158,6 @@ struct ModelConfig {
         [
             "type":"object",
             "properties":[
-                "note":["type":"string"],
                 "steps":[
                     "type":"array",
                     "minItems":1,
@@ -174,7 +173,7 @@ struct ModelConfig {
                     ]
                 ]
             ],
-            "required":["note","steps"],
+            "required":["steps"],
             "additionalProperties":false
         ]
     }
@@ -264,7 +263,9 @@ struct ModelConfig {
         image:CGImage?,
         fastLoop:Bool = false,
         promptCacheKey:String? = nil,
-        structuredJSON:Bool = true
+        structuredJSON:Bool = true,
+        thinkingLevel:ThinkingLevel = .off,
+        maxOutputTokens:Int? = nil
     ) throws -> URLRequest {
         try conversationPayload(
             system:system,
@@ -272,7 +273,9 @@ struct ModelConfig {
             actions:actions,
             fastLoop:fastLoop,
             promptCacheKey:promptCacheKey,
-            structuredJSON:structuredJSON
+            structuredJSON:structuredJSON,
+            thinkingLevel:thinkingLevel,
+            maxOutputTokens:maxOutputTokens
         )
     }
 
@@ -283,7 +286,9 @@ struct ModelConfig {
         fastLoop:Bool = true,
         promptCacheKey:String? = nil,
         structuredJSON:Bool = false,
-        disableReasoningParam:Bool = false
+        disableReasoningParam:Bool = false,
+        thinkingLevel:ThinkingLevel = .off,
+        maxOutputTokens:Int? = nil
     ) throws -> URLRequest {
         guard ready, !backend.isSubscriptionCLI, backend != .apple, !messages.isEmpty else {throw AgentError.invalid}
         let schema = Self.batchSchema(actions:actions)
@@ -305,18 +310,28 @@ struct ModelConfig {
                 contents.append(["role":gemRole, "parts":parts])
             }
             var genConfig:[String:Any] = ["temperature":0.1]
-            if fastLoop && !disableReasoningParam {
-                if m.lowercased().contains("gemini-3") {
-                    genConfig["thinkingConfig"] = ["thinkingLevel":"minimal"]
+            if let maxOutputTokens, maxOutputTokens > 0 {
+                genConfig["maxOutputTokens"] = maxOutputTokens
+            }
+            if !disableReasoningParam {
+                if thinkingLevel == .deep {
+                    if m.lowercased().contains("gemini-3") {
+                        genConfig["thinkingConfig"] = ["thinkingLevel":"high"]
+                    } else {
+                        genConfig["thinkingConfig"] = ["thinkingBudget":4096]
+                    }
                 } else {
-                    genConfig["thinkingConfig"] = ["thinkingBudget":0]
+                    if m.lowercased().contains("gemini-3") {
+                        genConfig["thinkingConfig"] = ["thinkingLevel":"minimal"]
+                    } else {
+                        genConfig["thinkingConfig"] = ["thinkingBudget":0]
+                    }
                 }
             }
             if structuredJSON {
                 let geminiSchema:[String:Any] = [
                     "type":"OBJECT",
                     "properties":[
-                        "note":["type":"STRING"],
                         "steps":[
                             "type":"ARRAY",
                             "items":[
@@ -329,7 +344,7 @@ struct ModelConfig {
                             ]
                         ]
                     ],
-                    "required":["note","steps"]
+                    "required":["steps"]
                 ]
                 genConfig["responseMimeType"] = "application/json"
                 genConfig["responseSchema"] = geminiSchema
@@ -356,7 +371,7 @@ struct ModelConfig {
                 let isAssistant = msg.role == "assistant"
                 var content:[[String:Any]] = [["type":isAssistant ? "output_text" : "input_text","text":msg.text]]
                 if !isAssistant, let image = msg.image {
-                    guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.62 : 0.72) else {throw AgentError.invalid}
+                    guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.76 : 0.80) else {throw AgentError.invalid}
                     let url = "data:image/jpeg;base64,"+bytes.base64EncodedString()
                     content.append(["type":"input_image","image_url":url])
                 }
@@ -366,8 +381,11 @@ struct ModelConfig {
             if let cacheKey = promptCacheKey, !cacheKey.isEmpty {
                 body["prompt_cache_key"] = cacheKey
             }
-            if fastLoop && !disableReasoningParam {
-                body["reasoning"] = ["effort":"none"]
+            if !disableReasoningParam {
+                body["reasoning"] = ["effort":ThinkingPolicy.openAIEffort(level:thinkingLevel)]
+            }
+            if let maxOutputTokens, maxOutputTokens > 0 {
+                body["max_output_tokens"] = maxOutputTokens
             }
             if structuredJSON {
                 body["text"] = ["format":constraint.merging(["type":"json_schema"]){a,_ in a}]
@@ -381,7 +399,7 @@ struct ModelConfig {
                 } else {
                     var content:[[String:Any]] = [["type":"text","text":msg.text]]
                     if let image = msg.image {
-                        guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.62 : 0.72) else {throw AgentError.invalid}
+                        guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.76 : 0.80) else {throw AgentError.invalid}
                         let url = "data:image/jpeg;base64,"+bytes.base64EncodedString()
                         content.append(["type":"image_url","image_url":["url":url]])
                     }
@@ -389,8 +407,18 @@ struct ModelConfig {
                 }
             }
             body["messages"] = chatMsgs
-            if fastLoop && backend == .openRouter && !disableReasoningParam {
-                body["reasoning"] = ["effort":"none","exclude":true]
+            if !disableReasoningParam {
+                if backend == .openRouter {
+                    body["reasoning"] = thinkingLevel == .deep
+                        ? ["effort":"high"]
+                        : ["effort":"none","exclude":true]
+                } else if backend == .local {
+                    // Ollama / MLX / Qwen3 / DeepSeek-R1 native thinking toggle (retried without it if rejected).
+                    body["think"] = (thinkingLevel == .deep)
+                }
+            }
+            if let maxOutputTokens, maxOutputTokens > 0 {
+                body["max_tokens"] = maxOutputTokens
             }
             if structuredJSON {
                 body["response_format"] = ["type":"json_schema","json_schema":constraint]

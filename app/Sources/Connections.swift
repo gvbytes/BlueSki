@@ -34,6 +34,10 @@ import SwiftUI
     @AppStorage("strictBlockingVerify") private var strictBlockingVerify = false
     @AppStorage("continuousFastLoop") private var continuousFastLoop = true
     @AppStorage("continuousSpeechChunks") private var continuousSpeechChunks = true
+    @AppStorage(MotorCortexMode.modeKey) private var dualCortexMode = MotorCortexMode.auto.rawValue
+    @AppStorage(MotorCortexMode.localPortKey) private var dualCortexPort = MotorCortexMode.defaultLocalPort
+    @AppStorage(MotorCortexMode.localModelKey) private var dualCortexModel = MotorCortexMode.defaultLocalModel
+    @AppStorage(ThinkingMode.defaultsKey) private var thinkingModeRaw = ThinkingMode.adaptive.rawValue
 
     @State var config: ModelConfig
     @State private var tab: Tab = .brain
@@ -584,6 +588,74 @@ import SwiftUI
                             }
                         }
                     }
+                }
+            }
+
+            // Dual-Cortex Fast Motor Hands card
+            card {
+                let activeMode = MotorCortexMode(rawValue: dualCortexMode) ?? .auto
+                let cortexInfo = DualCortexRouter.statusSummary(
+                    primary: config,
+                    mode: activeMode,
+                    localPort: dualCortexPort,
+                    localModel: dualCortexModel
+                )
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        sectionLabel("Dual-Cortex Motor Hands")
+                        Spacer()
+                        Text("Plan-Once + OSActionGraph")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.48))
+                    }
+                    Picker("", selection: $dualCortexMode) {
+                        ForEach(MotorCortexMode.allCases) { m in
+                            Text(m.rawValue).tag(m.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+
+                    if activeMode == .localVLM {
+                        HStack(spacing: 6) {
+                            glassField("Port (11434)", text: $dualCortexPort)
+                                .frame(width: 96)
+                            glassField("Local VLM (e.g. qwen2.5vl:7b)", text: $dualCortexModel)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(cortexInfo.ready ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
+                        Text(cortexInfo.detail)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(cortexInfo.ready ? .white.opacity(0.58) : Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    hairline()
+
+                    let activeThinking = ThinkingMode(rawValue: thinkingModeRaw) ?? .adaptive
+                    HStack {
+                        sectionLabel("Adaptive Thinking Budget")
+                        Spacer()
+                        Text(activeThinking == .deep ? "Deep" : "0-Think GUI")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.48))
+                    }
+                    Picker("", selection: $thinkingModeRaw) {
+                        ForEach(ThinkingMode.allCases) { tm in
+                            Text(tm.rawValue).tag(tm.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+
+                    Text(ThinkingPolicy.capabilitySummary(for: config.backend, mode: activeThinking))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

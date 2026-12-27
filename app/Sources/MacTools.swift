@@ -32,7 +32,7 @@ struct MacToolResult: Sendable {
     }
 }
 
-/// Safe, fast native macOS file, folder, screenshot, and clipboard engine (OpenSky-class system tools).
+/// Safe, fast native macOS file, folder, screenshot, and clipboard engine.
 /// Strictly sandboxed inside the user's home directory, blocking system/credential directories and destructive deletes.
 enum MacTools {
     private static let lock = NSLock()
@@ -379,7 +379,7 @@ enum MacTools {
     }
 
     /// Crop an exact normalized 0..1000 rectangle (x, y, w, h) from the display or active window,
-    /// copy PNG to clipboard, and optionally save to disk (matching & extending OpenSky's `copy_region`).
+    /// copy PNG to clipboard, and optionally save to disk (`copy_region`).
     static func copyRegion(
         normX:Int, normY:Int, normW:Int, normH:Int,
         windowOnly:Bool = false,
@@ -442,7 +442,7 @@ enum MacTools {
         return MacToolResult(summary:"Cropped region saved to \(shortPath) and copied to clipboard.", path:destURL.path, image:cropped, sourceBounds:croppedBounds)
     }
 
-    /// Record a 1–15 second hardware-encoded screen clip to ~/Movies (matching OpenSky's `record`).
+    /// Record a 1–15 second hardware-encoded screen clip to ~/Movies (`record`).
     static func recordScreen(seconds rawSeconds:Int, destination:String? = nil, baseHome:String = NSHomeDirectory()) async throws -> MacToolResult {
         guard CGPreflightScreenCaptureAccess() else {throw MacToolError.screenPermission}
         let secs = min(15, max(1, rawSeconds))

@@ -4,6 +4,18 @@ import Foundation
 /// Parsed unit emitted line-by-line during ultra-fast streaming command execution.
 enum FastStreamItem: Equatable {
     case command(Decision)
+    case holdEdge(control: TimelineControl, down: Bool, point: NormalizedPoint?)
+    case timedKey(control: TimelineControl, durationMs: Int, repeatCount: Int, intervalMs: Int)
+    case releaseAll
+    case clickSemantic(label: String)
+    case typeIntoSemantic(field: String, text: String)
+    case menuSemantic(query: String)
+    case spotlight(scope: SpotlightScope, query: String, autoSubmit: Bool)
+    case awaitSettle(timeoutMs: Int)
+    case watchChange(timeoutMs: Int)
+    case recallFrame(secondsAgo: Double?)
+    case thinkDeep(reason: String)
+    case escalate(reason: String)
     case inspect(InspectRegion)
     case sleepMs(Int)
     case confirm(String)
@@ -12,16 +24,18 @@ enum FastStreamItem: Equatable {
     case noop
 }
 
-/// Skydive / Mainplane compact line-oriented action protocol + prompt + parser.
+/// Compact line-oriented action protocol, prompt, and incremental streaming parser.
 /// Enables models with reasoning disabled to stream 1 short command per line (`move X,Y`, `click`,
-/// `type ...`, `scroll down 300`, `sleep 120`, `confirm ...`, `ink ...`, `done`) for immediate dispatch.
+/// `type ...`, `hold space 300`, `keydown shift`, `keyup shift`, `release`, `scroll down 300`,
+/// `sleep 120`, `confirm ...`, `ink ...`, `done`) for immediate dispatch.
 enum FastActionDSL {
     static let allLoopActions: [String] = [
         "move", "click", "click_xy", "click_pointer",
         "double_click_xy", "double_click_pointer",
         "right_click_xy", "right_click_pointer",
-        "drag", "type", "key", "scroll",
+        "drag", "path", "type", "key", "hold", "keydown", "keyup", "mousedown", "mouseup", "release", "scroll",
         "open", "visit", "search", "wait", "inspect",
+        "click_label", "type_into", "menu", "spotlight", "await_settle", "watch_change", "recall_frame", "think_deep", "escalate",
         "annotate_box", "annotate_circle", "annotate_line", "annotate_label",
         "done", "answer"
     ]
@@ -35,18 +49,31 @@ enum FastActionDSL {
     - `double X,Y` (or `double`) — double-click
     - `right X,Y` (or `right`) — right-click
     - `drag X1,Y1->X2,Y2` (optional `|shift`, `|alt`, `|cmd`)
+    - `path X1,Y1->X2,Y2->X3,Y3` (optional `|shift`, `|alt`, `|cmd`) — draw a smooth continuous multi-vertex stroke without lifting the mouse; reuse exact coordinates from `spatial_anchors:` & magenta vertex pins to connect shapes seamlessly!
     - `type <single line text>` (or `text <single line text>`) — type verbatim text
     - `key <chord>` — e.g. `key enter`, `key cmd+f`, `key tab`, `key escape`, `key down`
+    - `hold <key> <ms> [repeat=<n>] [interval=<ms>]` — timed key hold/repeat (e.g. `hold space 250`, `hold down 40 repeat=5`)
+    - `keydown <key>` / `keyup <key>` / `mousedown [left|right|middle] [X,Y]` / `mouseup [left|right|middle]` / `release` — explicit holds and atomic release
     - `scroll up` / `scroll down` / `scroll down 350`
     - `open <AppName>` / `visit <https://...>` / `search <query>`
+    - `spotlight <query>` / `spotlight_apps <app>` / `spotlight_files <file>` / `spotlight_actions <action>` / `spotlight_clipboard` — native macOS Spotlight (`⌘ Space` + `⌘1`..`⌘4`) to launch any app, System Settings pane, file, macOS Action, or Clipboard history
+    - `click_label <button/link text>` — locally finds & clicks a semantic UI label via live AX/OCR (<30 ms, survives page loads!)
+    - `type_into <field label> | <text>` — locally focuses `<field label>` and types `<text>` in one OS-speed step
+    - `menu <command>` — dynamically triggers a live macOS menu bar item (e.g. `menu New Tab`, `menu Export as PDF`)
+    - `await_settle [ms]` — locally waits for navigation/animation to finish painting before running the next semantic step
+    - `watch_change [ms]` — for ongoing/turn-based tasks (games, live monitors), wait locally at $0 cost until the screen/opponent visibly changes, then resume immediately with the exact `changed_region`
+    - `recall_frame [seconds]` / `recall_transient` — pull a past changed keyframe from the RAM-only 30s episodic ring buffer to inspect something that flashed or disappeared seconds earlier
+    - `think_deep <reason>` — metacognitive escape hatch: when running in 0-Think speed mode, emit this alone on line 1 ONLY if the current step genuinely needs deep multi-step reasoning to solve accurately (BlueSki immediately unlocks Deep Thinking for this turn)
     - `inspect X,Y,W,H` — zoom into an HD crop of normalized region X,Y,W,H when text/icons are small
     - `sleep <ms>` — brief settle pause in ms (e.g. `sleep 120`)
     - `confirm <question>` — ask the user before any irreversible, payment, delete, or message-send action
     - `ink box x,y,w,h|label` / `ink circle x,y,r|label` / `ink label x,y|text`
-    - `say <short status>` — optional concise status/spoken note while working
-    - `done <short completion summary>` — goal finished cleanly
+    - `say <short status>` — ONLY for long multi-step tasks; NEVER emit `say` on simple actions
+    - `done` — emit BARE `done` (zero text!) when an action command is finished; ONLY write `done <concise answer>` when the user asked a question (`what`, `why`, `how`, `summarize`, `read`, `?`)
     - `noop` — emit alone when monitoring partial speech/waiting for the screen with nothing to act on yet
-    Act as soon as an intent is unambiguous. Never repeat a click endlessly if the screen already changed or failed safely. Never narrate before commands.
+    PLAN-ONCE SPEED: For multi-step workflows (even across an `open` or `visit`!), emit the full safe semantic chain in ONE pass using `open`/`visit` + `await_settle` + `click_label`/`type_into`/`menu` + `done` — BlueSki executes every semantic step locally at OS speed without another thinking round-trip, and auto-recovers only if a target isn't visible. Never batch past a popup confirmation or irreversible action. Never waste output tokens writing completion summaries for action commands.
+    SPEECH-SLIP RESILIENCE: Voice input may contain stutters, mid-sentence self-corrections, or Apple Speech homophones. If `asr_hints:` lists low-confidence alternatives, infer the intended on-screen target from visible controls/context instead of failing or asking unnecessary clarifying questions.
+    Act as soon as an intent is unambiguous. Feedback reports numbered steps (`#1`, `#2`) with timing relative to frame capture (`ms before/after capture`). Completed means OS input dispatch only—verify visible UI updates on a later frame and never repeat incomplete typed prefixes. Never narrate before commands.
     """
 
     static func parseLine(_ raw: String, allowedActions: Set<String> = Set(allLoopActions)) -> FastStreamItem? {
@@ -121,14 +148,62 @@ enum FastActionDSL {
             guard allowedActions.contains("drag"), Command.parseDragSpec(argRaw) != nil else { return nil }
             return .command(Decision(action: "drag", argument: argRaw))
 
+        case "path", "polyline", "stroke":
+            guard allowedActions.contains("path") || allowedActions.contains("drag"),
+                  SpatialAnchorLedger.parsePathSpec(argRaw) != nil else { return nil }
+            return .command(Decision(action: "path", argument: argRaw))
+
         case "type", "text":
             guard allowedActions.contains("type"), let clean = unquoteTextArg(argRaw),
                   !clean.isEmpty, clean.count <= 1200 else { return nil }
             return .command(Decision(action: "type", argument: clean))
 
         case "key", "press", "shortcut":
-            guard allowedActions.contains("key"), let chord = Shortcut.parse(argRaw) else { return nil }
+            guard allowedActions.contains("key") else { return nil }
+            let keyParts = argRaw.split(whereSeparator: \.isWhitespace).map(String.init)
+            if keyParts.count >= 2, let dur = Int(keyParts[1]), (1...30_000).contains(dur),
+               let ctrl = TimelineControl.parseKey(keyParts[0]) {
+                let (rep, iv) = parseRepeatInterval(Array(keyParts.dropFirst(2)))
+                return .timedKey(control: ctrl, durationMs: dur, repeatCount: rep, intervalMs: iv)
+            }
+            guard let chord = Shortcut.parse(argRaw) else { return nil }
             return .command(Decision(action: "key", argument: chord.name))
+
+        case "hold":
+            guard allowedActions.contains("hold") || allowedActions.contains("key") else { return nil }
+            let parts = argRaw.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard parts.count >= 2,
+                  let ctrl = TimelineControl.parseKey(parts[0]),
+                  let dur = Int(parts[1].replacingOccurrences(of: "ms", with: "")),
+                  (1...30_000).contains(dur) else { return nil }
+            let (rep, iv) = parseRepeatInterval(Array(parts.dropFirst(2)))
+            return .timedKey(control: ctrl, durationMs: dur, repeatCount: rep, intervalMs: iv)
+
+        case "keydown":
+            guard allowedActions.contains("keydown") || allowedActions.contains("key"),
+                  let ctrl = TimelineControl.parseKey(argRaw) else { return nil }
+            return .holdEdge(control: ctrl, down: true, point: nil)
+
+        case "keyup":
+            guard allowedActions.contains("keyup") || allowedActions.contains("key"),
+                  let ctrl = TimelineControl.parseKey(argRaw) else { return nil }
+            return .holdEdge(control: ctrl, down: false, point: nil)
+
+        case "mousedown":
+            guard allowedActions.contains("mousedown") || allowedActions.contains("click") else { return nil }
+            let (btn, pt) = parseMouseEdgeArgs(argRaw)
+            guard let btn else { return nil }
+            return .holdEdge(control: btn, down: true, point: pt)
+
+        case "mouseup":
+            guard allowedActions.contains("mouseup") || allowedActions.contains("click") else { return nil }
+            let (btn, pt) = parseMouseEdgeArgs(argRaw)
+            guard let btn else { return nil }
+            return .holdEdge(control: btn, down: false, point: pt)
+
+        case "release", "release_all":
+            guard allowedActions.contains("release") || allowedActions.contains("key") else { return nil }
+            return .releaseAll
 
         case "scroll":
             guard allowedActions.contains("scroll") else { return nil }
@@ -149,6 +224,83 @@ enum FastActionDSL {
             guard allowedActions.contains("search"), !argRaw.isEmpty, argRaw.count <= 250 else { return nil }
             return .command(Decision(action: "search", argument: argRaw))
 
+        case "click_label", "click_text", "click_semantic", "press_label":
+            guard allowedActions.contains("click_label") || allowedActions.contains("click") else { return nil }
+            let clean = unquoteTextArg(argRaw) ?? argRaw
+            guard !clean.isEmpty, clean.count <= 120 else { return nil }
+            return .clickSemantic(label: clean)
+
+        case "type_into", "fill":
+            guard allowedActions.contains("type_into") || allowedActions.contains("type") else { return nil }
+            let parts = argRaw.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count == 2 else { return nil }
+            let field = unquoteTextArg(parts[0]) ?? parts[0]
+            let text = unquoteTextArg(parts[1]) ?? parts[1]
+            guard !field.isEmpty, field.count <= 120, !text.isEmpty, text.count <= 1200 else { return nil }
+            return .typeIntoSemantic(field: field, text: text)
+
+        case "menu", "menu_semantic":
+            guard allowedActions.contains("menu") || allowedActions.contains("key") else { return nil }
+            let clean = unquoteTextArg(argRaw) ?? argRaw
+            guard !clean.isEmpty, clean.count <= 120 else { return nil }
+            return .menuSemantic(query: clean)
+
+        case "spotlight", "spotlight_apps", "spotlight_files", "spotlight_actions", "spotlight_clipboard":
+            guard allowedActions.contains("spotlight") || allowedActions.contains("open") else { return nil }
+            let clean = unquoteTextArg(argRaw) ?? argRaw
+            switch verb {
+            case "spotlight_clipboard":
+                return .spotlight(scope: .clipboard, query: "", autoSubmit: false)
+            case "spotlight_apps":
+                guard !clean.isEmpty, clean.count <= 120 else { return nil }
+                return .spotlight(scope: .applications, query: clean, autoSubmit: true)
+            case "spotlight_files":
+                guard !clean.isEmpty, clean.count <= 120 else { return nil }
+                return .spotlight(scope: .files, query: clean, autoSubmit: false)
+            case "spotlight_actions":
+                guard !clean.isEmpty, clean.count <= 120 else { return nil }
+                return .spotlight(scope: .actions, query: clean, autoSubmit: false)
+            default:
+                return .spotlight(scope: .all, query: String(clean.prefix(120)), autoSubmit: !clean.isEmpty)
+            }
+
+        case "await_settle", "wait_load", "await_load", "settle":
+            if argRaw.isEmpty { return .awaitSettle(timeoutMs: 1400) }
+            let clean = argRaw.lowercased().replacingOccurrences(of: "ms", with: "").trimmingCharacters(in: .whitespaces)
+            if let ms = Int(clean) {
+                return .awaitSettle(timeoutMs: max(200, min(3500, ms)))
+            }
+            return .awaitSettle(timeoutMs: 1400)
+
+        case "watch_change", "await_change", "wait_change", "wait_opponent", "watch_next":
+            if argRaw.isEmpty { return .watchChange(timeoutMs: ReactiveAutopilot.defaultWatchTimeoutMs) }
+            let clean = argRaw.lowercased().replacingOccurrences(of: "ms", with: "").trimmingCharacters(in: .whitespaces)
+            if let ms = Int(clean) {
+                return .watchChange(timeoutMs: max(1000, min(60_000, ms)))
+            }
+            return .watchChange(timeoutMs: ReactiveAutopilot.defaultWatchTimeoutMs)
+
+        case "recall_frame", "recall_past":
+            guard allowedActions.contains("recall_frame") || allowedActions.contains("inspect") else { return nil }
+            let clean = argRaw.lowercased().replacingOccurrences(of: "s", with: "").trimmingCharacters(in: .whitespaces)
+            if let secs = Double(clean), secs >= 0 {
+                return .recallFrame(secondsAgo: min(30.0, secs))
+            }
+            return .recallFrame(secondsAgo: 5.0)
+
+        case "recall_transient", "recall_flash":
+            guard allowedActions.contains("recall_frame") || allowedActions.contains("inspect") else { return nil }
+            return .recallFrame(secondsAgo: nil)
+
+        case "think_deep", "deep_think", "need_thinking":
+            guard allowedActions.contains("think_deep") || allowedActions.contains("escalate") else { return nil }
+            return .thinkDeep(reason: unquoteTextArg(argRaw) ?? argRaw)
+
+        case "escalate":
+            guard allowedActions.contains("escalate") else { return nil }
+            return .escalate(reason: unquoteTextArg(argRaw) ?? argRaw)
+
         case "sleep", "wait":
             if argRaw.isEmpty { return .sleepMs(200) }
             let trimmed = argRaw.lowercased().replacingOccurrences(of: "@", with: "")
@@ -159,7 +311,7 @@ enum FastActionDSL {
                 return .sleepMs(max(20, min(3000, Int((secs * 1000.0).rounded()))))
             }
             if let num = Int(trimmed) {
-                // Distinguish Skydive timestamps (>= 1_000_000_000), small second counts (1..3 for wait), or ms
+                // Distinguish Unix timestamps (>= 1_000_000_000), small second counts (1..3 for wait), or ms
                 if num >= 1_000_000_000 {
                     return .noop
                 }
@@ -189,6 +341,32 @@ enum FastActionDSL {
         }
     }
 
+    private static func parseRepeatInterval(_ extras: [String]) -> (Int, Int) {
+        var rep = 1
+        var iv = 0
+        for tok in extras {
+            let low = tok.lowercased()
+            if low.hasPrefix("repeat="), let v = Int(low.dropFirst(7)) {
+                rep = max(1, min(ActionTimeline.maxRepeat, v))
+            } else if low.hasPrefix("interval="), let v = Int(low.dropFirst(9).replacingOccurrences(of: "ms", with: "")) {
+                iv = max(0, min(5000, v))
+            }
+        }
+        return (rep, iv)
+    }
+
+    private static func parseMouseEdgeArgs(_ raw: String) -> (TimelineControl?, NormalizedPoint?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return (.button(.left), nil) }
+        if let pt = NormalizedPoint.parse(trimmed) { return (.button(.left), pt) }
+        let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        if let btn = TimelineControl.parseButton(parts[0]) {
+            let pt = parts.count >= 2 ? NormalizedPoint.parse(parts.dropFirst().joined(separator: " ")) : nil
+            return (btn, pt)
+        }
+        return (nil, nil)
+    }
+
     private static func unquoteTextArg(_ raw: String) -> String? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
@@ -209,7 +387,7 @@ enum FastActionDSL {
            let px = Int(parts[1]), (1...3000).contains(px) {
             return "\(parts[0]) \(px)"
         }
-        // Optional dx,dy pixel scroll from Skydive style (`scroll 0,-240` or `scroll -300`)
+        // Optional dx,dy pixel scroll (`scroll 0,-240` or `scroll -300`)
         if parts.count == 1, let dy = Int(parts[0]), dy != 0 {
             let dir = dy < 0 ? "up" : "down"
             return "\(dir) \(min(3000, abs(dy)))"
@@ -265,18 +443,22 @@ struct StreamingLineActionExtractor {
     }
 
     let allowedActions: Set<String>
+    let earlyCutDone: Bool
     private var lineBuffer = ""
     private(set) var fullText = ""
     private(set) var format: Format = .undecided
     private(set) var emittedCount = 0
+    private(set) var cutDoneEarly = false
 
-    init(allowedActions: [String] = FastActionDSL.allLoopActions) {
+    init(allowedActions: [String] = FastActionDSL.allLoopActions, earlyCutDone: Bool = false) {
         self.allowedActions = Set(allowedActions)
+        self.earlyCutDone = earlyCutDone
     }
 
     /// Feed incremental delta tokens. Returns complete parsed items in arrival order.
+    /// When `earlyCutDone == true`, cuts off closing prose the exact millisecond a `done ` / `done.` line begins.
     mutating func feed(_ delta: String) -> [FastStreamItem] {
-        guard !delta.isEmpty else { return [] }
+        guard !delta.isEmpty, !cutDoneEarly else { return [] }
         fullText.append(delta)
         if format == .undecided {
             let trimmed = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -297,6 +479,26 @@ struct StreamingLineActionExtractor {
             if let item = FastActionDSL.parseLine(line, allowedActions: allowedActions) {
                 if item != .noop { emittedCount += 1 }
                 ready.append(item)
+                if case .done = item, earlyCutDone {
+                    cutDoneEarly = true
+                    lineBuffer = ""
+                    return ready
+                }
+            }
+        }
+        // Sub-line instant done cutoff: do NOT sit waiting 2–3s for a closing summary after `done ` arrives!
+        if earlyCutDone {
+            var pending = String(lineBuffer.drop(while: { $0 == " " || $0 == "\t" }))
+            if pending.hasPrefix("- ") || pending.hasPrefix("* ") {
+                pending = String(pending.dropFirst(2).drop(while: { $0 == " " || $0 == "\t" }))
+            }
+            let low = pending.lowercased()
+            if low.hasPrefix("done ") || low.hasPrefix("done.") || low.hasPrefix("done!")
+                || low.hasPrefix("finish ") || low.hasPrefix("finish.") {
+                cutDoneEarly = true
+                lineBuffer = ""
+                emittedCount += 1
+                ready.append(.done(""))
             }
         }
         return ready

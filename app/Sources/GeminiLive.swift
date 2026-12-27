@@ -1397,8 +1397,8 @@ final class GeminiLiveClient: @unchecked Sendable {
                             for call in calls {
                                 guard self.liveTools.isCurrent(tokenEpoch) else {return}
                                 let curRound = box.lock.withLock { () -> Int in box.rounds += 1; return box.rounds }
-                                guard curRound <= 24 else {
-                                    for f in GeminiLiveWire.toolResponseFrames(mode:wireMode, callID:call.id, toolName:call.name, text:"Reached max 24 steps.", base64JPEG:nil, finished:true, isError:true) {
+                                guard curRound <= 200 else {
+                                    for f in GeminiLiveWire.toolResponseFrames(mode:wireMode, callID:call.id, toolName:call.name, text:"Reached max 200 steps.", base64JPEG:nil, finished:true, isError:true) {
                                         self.sendJSON(f)
                                     }
                                     finish(.success((box.lock.withLock {box.replyText}, curRound)))

@@ -7,6 +7,8 @@ enum VoiceResult {
 @MainActor protocol SpeechSource: AnyObject {
     var manualEndOfSpeech:Bool {get set}
     var onLevel:((Double)->Void)? {get set}
+    var contextualStringsProvider:(() -> [String])? {get set}
+    var latestCaptureBundle:SpeechCaptureBundle {get}
     func stop()
     func finishNow()
     func start(update:@escaping (String)->Void, finished:@escaping (VoiceResult)->Void) async
@@ -14,6 +16,8 @@ enum VoiceResult {
 extension SpeechSource {
     var manualEndOfSpeech:Bool {get {false} set {}}
     var onLevel:((Double)->Void)? {get {nil} set {}}
+    var contextualStringsProvider:(() -> [String])? {get {nil} set {}}
+    var latestCaptureBundle:SpeechCaptureBundle {.empty}
     func finishNow() {}
 }
 
@@ -80,6 +84,8 @@ enum SpeechPace:String, CaseIterable {
     private var activeFinished:((VoiceResult)->Void)?
     var manualEndOfSpeech = false
     var onLevel:((Double)->Void)?
+    var contextualStringsProvider:(() -> [String])?
+    private(set) var latestCaptureBundle:SpeechCaptureBundle = .empty
 
     static func activeLocaleIdentifier() -> String {
         UserDefaults.standard.string(forKey:"speechLocale") ?? "en-US"
@@ -160,6 +166,7 @@ enum SpeechPace:String, CaseIterable {
 
     func start(update:@escaping (String)->Void, finished:@escaping (VoiceResult)->Void) async {
         stop()
+        latestCaptureBundle = .empty
         activeFinished = finished
         let token = id
         guard let recognizer = currentRecognizer() else {
@@ -265,13 +272,18 @@ enum SpeechPace:String, CaseIterable {
         req.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
         req.shouldReportPartialResults = true
         req.taskHint = .dictation
-        req.contextualStrings = ["Blueski","Codex","Claude Code","Antigravity","new tab","next tab","previous tab","Reddit","Google Chrome","Wikipedia","in a new tab","Show controls","Scroll down","Scroll up","Click","Confirm","Cancel","Stop listening","Read window","Dictate","Write","New line","Press enter","Actually","Instead","Screenshot","Camera","Open camera","Diary","Downloads","Desktop","Documents","Folder","Copy it to"]
+        req.contextualStrings = contextualStringsProvider?() ?? DynamicSpeechBias.buildContextualStrings(
+            axLabels: [],
+            windowTitle: nil,
+            browserHost: nil
+        )
         route.set(req)
         task = recognizer.recognitionTask(with:req) { [weak self, weak req] result,error in
             DispatchQueue.main.async {
                 guard let self, self.id == token, let req, self.request === req else {return}
                 if let result {
                     let previous = self.transcript.text
+                    self.latestCaptureBundle = SpeechCaptureBundle.from(result: result)
                     self.transcript.revise(VoiceTurn.cleanTranscript(result.bestTranscription.formattedString))
                     if previous != self.transcript.text {
                         self.checkTask?.cancel()

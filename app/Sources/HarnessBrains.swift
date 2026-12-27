@@ -641,6 +641,7 @@ final class HarnessRuntime: @unchecked Sendable {
     private var agyOut:FileHandle?
     private var agyBuffer = Data()
     private var agyModel = ""
+    private var agyThinkingLevel:ThinkingLevel? = nil
     private var agyTurnCount = 0
     private var agyStreamCancelled = false
     private let agyStderr = StderrTail()
@@ -649,6 +650,7 @@ final class HarnessRuntime: @unchecked Sendable {
     private var agyACPOut:FileHandle?
     private var agyACPBuffer = Data()
     private var agyACPModel = ""
+    private var agyACPThinkingLevel:ThinkingLevel? = nil
     private var agyACPSessionID = ""
     private var agyACPTurnCount = 0
     private var agyACPNextReqID = 1
@@ -663,6 +665,7 @@ final class HarnessRuntime: @unchecked Sendable {
     private var claudeOut:FileHandle?
     private var claudeBuffer = Data()
     private var claudeModel = ""
+    private var claudeThinkingLevel:ThinkingLevel = .off
     private var claudeTurnCount = 0
     private var claudeCancelRequested = false
     private var claudeActiveProc:Process?
@@ -694,12 +697,12 @@ final class HarnessRuntime: @unchecked Sendable {
         let procs = [agyProc, agyACPProc, claudeProc, activeProcess].compactMap{$0}
         let activeSID = agyACPActiveSessionID
         let acpIn = agyACPIn
-        agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0; agyStreamCancelled = false
+        agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyThinkingLevel = nil; agyTurnCount = 0; agyStreamCancelled = false
         agyACPProc = nil; agyACPIn = nil; agyACPOut = nil; agyACPBuffer = Data()
-        agyACPModel = ""; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPNextReqID = 1
+        agyACPModel = ""; agyACPThinkingLevel = nil; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPNextReqID = 1
         agyACPActiveSessionID = nil; agyACPCancelledAt = nil; agyACPPrewarming = false
         agyACPFailedUnavailable = false; agyACPSupportsImage = true
-        claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""
+        claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""; claudeThinkingLevel = .off
         claudeTurnCount = 0; claudeCancelRequested = false; claudeActiveProc = nil
         activeProcess = nil
         lock.unlock()
@@ -738,12 +741,12 @@ final class HarnessRuntime: @unchecked Sendable {
                         self.lock.withLock { self.agyACPPrewarming = false }
                         self.acpRPCSemaphore.signal()
                     }
-                    _ = try? self.ensureACPSession(bin:bin, model:chosen, capabilities:caps, isolateNewSession:false)
+                    _ = try? self.ensureACPSession(bin:bin, model:ThinkingPolicy.antigravityModel(base:chosen, level:.off), capabilities:caps, isolateNewSession:false, thinkingLevel:.off)
                 } else {
-                    _ = try? self.ensureAgy(bin:bin, model:chosen, capabilities:caps)
+                    _ = try? self.ensureAgy(bin:bin, model:ThinkingPolicy.antigravityModel(base:chosen, level:.off), capabilities:caps, thinkingLevel:.off)
                 }
             } else if backend == .claudeCode {
-                _ = try? self.ensureClaude(bin:bin, model:chosen, capabilities:caps)
+                _ = try? self.ensureClaude(bin:bin, model:chosen, capabilities:caps, thinkingLevel:.off)
             }
         }
     }
@@ -844,14 +847,16 @@ final class HarnessRuntime: @unchecked Sendable {
         return ACPStreamEvent(delta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
     }
 
-    /// Build `agy` launch arguments cleanly, omitting `--effort=low` when the model slug already carries an effort tier
-    /// (`-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`), and honoring probed binary capabilities.
-    static func agyArguments(model:String, visionDir:String, capabilities:CLICapabilities? = nil) -> [String] {
-        let lower = model.lowercased()
+    /// Build `agy` launch arguments cleanly, omitting `--effort` when the model slug already carries an effort tier
+    /// (`-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`), and honoring probed binary capabilities and `ThinkingPolicy`.
+    static func agyArguments(model:String, visionDir:String, capabilities:CLICapabilities? = nil, thinkingLevel:ThinkingLevel? = nil) -> [String] {
+        let resolvedModel = thinkingLevel.map { ThinkingPolicy.antigravityModel(base: model, level: $0) } ?? model
+        let lower = resolvedModel.lowercased()
         let hasBuiltInEffort = lower.hasSuffix("-none") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-high") || lower.hasSuffix("-xhigh") || lower.hasSuffix("-max")
-        var args = ["--model=" + model]
+        var args = ["--model=" + resolvedModel]
         if !hasBuiltInEffort && (capabilities?.supportsEffort ?? true) {
-            args.append("--effort=low")
+            let effort = thinkingLevel.map { ThinkingPolicy.agyEffortFlag(level: $0) } ?? "low"
+            args.append("--effort=" + effort)
         }
         args += [
             "--mode=auto",
@@ -867,7 +872,7 @@ final class HarnessRuntime: @unchecked Sendable {
 
     /// Build `claude` launch arguments using verified public CLI flags (`--include-partial-messages` for real-time deltas).
     /// Never uses `--bare` because that disables OAuth/keychain subscription authentication.
-    static func claudeArguments(model:String, capabilities:CLICapabilities? = nil) -> [String] {
+    static func claudeArguments(model:String, capabilities:CLICapabilities? = nil, thinkingLevel:ThinkingLevel = .off) -> [String] {
         var args = [
             "-p",
             "--input-format", "stream-json",
@@ -890,7 +895,7 @@ final class HarnessRuntime: @unchecked Sendable {
             args.append("--disable-slash-commands")
         }
         if capabilities?.supportsEffort ?? true {
-            args += ["--effort", "low"]
+            args += ["--effort", ThinkingPolicy.claudeEffortFlag(level: thinkingLevel)]
         }
         args += ["--model", model]
         return args
@@ -953,14 +958,14 @@ final class HarnessRuntime: @unchecked Sendable {
         !annotated || controlCount + ocrCount < 3
     }
 
-    func ask(backend:Backend, model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true) async throws -> String {
+    func ask(backend:Backend, model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true, thinkingLevel:ThinkingLevel = .off) async throws -> String {
         switch backend {
         case .antigravity:
-            return try await askAntigravity(model:model, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead)
+            return try await askAntigravity(model:model, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead, thinkingLevel:thinkingLevel)
         case .claudeCode:
-            return try await askClaude(model:model, system:system, context:context, actions:actions, image:image)
+            return try await askClaude(model:model, system:system, context:context, actions:actions, image:image, thinkingLevel:thinkingLevel)
         case .codexCLI:
-            return try await askCodex(model:model, system:system, context:context, actions:actions, image:image)
+            return try await askCodex(model:model, system:system, context:context, actions:actions, image:image, thinkingLevel:thinkingLevel)
         default:
             throw AgentError.invalid
         }
@@ -1019,17 +1024,18 @@ final class HarnessRuntime: @unchecked Sendable {
     private func batchInstruction(actions:[String]) -> String {
         let list = actions.joined(separator:", ")
         return """
-        Reply ONLY with a single raw JSON object (no markdown fences, no commentary):
-        {"note":"brief status phrase","steps":[{"action":"<one of: \(list)>","argument":"<raw value>"}]}
-        Include 1 to 4 steps. Stop the batch after any open, visit, drag, answer, clarify, done, search, or point action.
+        Reply ONLY with a single raw JSON object (no markdown fences, no prose, no note field):
+        {"steps":[{"action":"<one of: \(list)>","argument":"<raw value>"}]}
+        Include 1 to 4 steps. Stop the batch after any open, visit, drag, path, answer, clarify, done, search, or point action.
         """
     }
 
-    private func askAntigravity(model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true) async throws -> String {
+    private func askAntigravity(model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true, thinkingLevel:ThinkingLevel = .off) async throws -> String {
         guard let bin = binaryResolver(.antigravity) else {
             throw ModelFailure(description:"Antigravity CLI (agy) not found.")
         }
-        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let baseChosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let chosen = ThinkingPolicy.antigravityModel(base:baseChosen, level:thinkingLevel)
         let caps = CLICapabilities.resolve(executable:bin, backend:.antigravity)
         let tryACP:Bool = caps.supportsACP && caps.supportsACPStdio && lock.withLock { !agyACPFailedUnavailable }
         if tryACP {
@@ -1043,6 +1049,7 @@ final class HarnessRuntime: @unchecked Sendable {
                     actions:actions,
                     image:image,
                     isolateNewSession:false,
+                    thinkingLevel:thinkingLevel,
                     onDelta:nil
                 )
             } catch is ACPImageUnsupportedError {
@@ -1051,7 +1058,7 @@ final class HarnessRuntime: @unchecked Sendable {
                 lock.withLock { agyACPFailedUnavailable = true }
             }
         }
-        return try await askAntigravityStreamJSON(bin:bin, model:chosen, capabilities:caps, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead)
+        return try await askAntigravityStreamJSON(bin:bin, model:chosen, capabilities:caps, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead, thinkingLevel:thinkingLevel)
     }
 
     /// Run isolated single-turn visual verification for Antigravity on a fresh ephemeral ACP `sessionId`
@@ -1103,12 +1110,14 @@ final class HarnessRuntime: @unchecked Sendable {
         context:String,
         actions:[String],
         image:CGImage?,
-        lineDSL:Bool = false
+        lineDSL:Bool = false,
+        thinkingLevel:ThinkingLevel = .off
     ) throws -> (stream:AsyncThrowingStream<String, Error>, cancel:@Sendable () -> Void) {
         guard let bin = binaryResolver(.antigravity) else {
             throw ModelFailure(description:"Antigravity CLI (agy) not found.")
         }
-        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let baseChosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let chosen = ThinkingPolicy.antigravityModel(base:baseChosen, level:thinkingLevel)
         let caps = CLICapabilities.resolve(executable:bin, backend:.antigravity)
 
         final class StreamBox: @unchecked Sendable {
@@ -1139,6 +1148,7 @@ final class HarnessRuntime: @unchecked Sendable {
                         image:image,
                         isolateNewSession:false,
                         lineDSL:lineDSL,
+                        thinkingLevel:thinkingLevel,
                         onSessionReady: { sid in
                             box.lock.withLock { box.acpSid = sid }
                         },
@@ -1183,7 +1193,8 @@ final class HarnessRuntime: @unchecked Sendable {
                     actions:actions,
                     image:image,
                     requireImageRead:true,
-                    lineDSL:lineDSL
+                    lineDSL:lineDSL,
+                    thinkingLevel:thinkingLevel
                 )
                 let halted = box.lock.withLock { box.cancelledEarly }
                 if !halted {
@@ -1335,7 +1346,7 @@ final class HarnessRuntime: @unchecked Sendable {
             guard target == nil || agyACPProc === target else {return nil}
             let p = agyACPProc
             agyACPProc = nil; agyACPIn = nil; agyACPOut = nil; agyACPBuffer = Data()
-            agyACPModel = ""; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPActiveSessionID = nil; agyACPCancelledAt = nil
+            agyACPModel = ""; agyACPThinkingLevel = nil; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPActiveSessionID = nil; agyACPCancelledAt = nil
             if activeProcess === p {activeProcess = nil}
             return p
         }
@@ -1343,7 +1354,7 @@ final class HarnessRuntime: @unchecked Sendable {
     }
 
     /// Ensure an initialized `agy acp` stdio process and a configured session exist (caller MUST hold `acpRPCSemaphore`).
-    private func ensureACPSession(bin:String, model:String, capabilities:CLICapabilities?, isolateNewSession:Bool) throws -> (proc:Process, inHandle:FileHandle, outHandle:FileHandle, sessionID:String, turnNum:Int, buffer:Data, supportsImage:Bool) {
+    private func ensureACPSession(bin:String, model:String, capabilities:CLICapabilities?, isolateNewSession:Bool, thinkingLevel:ThinkingLevel = .off) throws -> (proc:Process, inHandle:FileHandle, outHandle:FileHandle, sessionID:String, turnNum:Int, buffer:Data, supportsImage:Bool) {
         let existing:(Process, FileHandle, FileHandle, String, Int, Data, Bool)? = lock.withLock {
             guard let p = agyACPProc, p.isRunning, let inH = agyACPIn, let outH = agyACPOut else {return nil}
             let buf = agyACPBuffer
@@ -1441,9 +1452,10 @@ final class HarnessRuntime: @unchecked Sendable {
                     buffer:&localBuf,
                     timeout:15
                 )
+                let desiredThought = ThinkingPolicy.agyACPThoughtLevel(level:thinkingLevel)
                 _ = try? sendACPRequest(
                     method:"session/set_config_option",
-                    params:["sessionId":sid, "configId":"thought_level", "value":Self.acpThoughtLevel(for:model)],
+                    params:["sessionId":sid, "configId":"thought_level", "value":desiredThought],
                     inHandle:inH,
                     outHandle:outH,
                     buffer:&localBuf,
@@ -1451,7 +1463,7 @@ final class HarnessRuntime: @unchecked Sendable {
                 )
                 _ = try? sendACPRequest(
                     method:"session/set_config_option",
-                    params:["sessionId":sid, "configId":"mode", "value":"plan"],
+                    params:["sessionId":sid, "configId":"mode", "value":ThinkingPolicy.agyACPMode(level:thinkingLevel)],
                     inHandle:inH,
                     outHandle:outH,
                     buffer:&localBuf,
@@ -1462,6 +1474,7 @@ final class HarnessRuntime: @unchecked Sendable {
                 }
                 lock.withLock {
                     agyACPModel = model
+                    agyACPThinkingLevel = thinkingLevel
                     agyACPSessionID = sid
                     agyACPTurnCount = 0
                 }
@@ -1472,6 +1485,25 @@ final class HarnessRuntime: @unchecked Sendable {
                 closeACP(ifMatches:proc)
                 throw error
             }
+        } else if lock.withLock({ agyACPThinkingLevel != thinkingLevel }) {
+            // Flip thought_level + mode in-place on the existing warm ACP session with zero respawn latency.
+            _ = try? sendACPRequest(
+                method:"session/set_config_option",
+                params:["sessionId":currentSID, "configId":"thought_level", "value":ThinkingPolicy.agyACPThoughtLevel(level:thinkingLevel)],
+                inHandle:inH,
+                outHandle:outH,
+                buffer:&localBuf,
+                timeout:10
+            )
+            _ = try? sendACPRequest(
+                method:"session/set_config_option",
+                params:["sessionId":currentSID, "configId":"mode", "value":ThinkingPolicy.agyACPMode(level:thinkingLevel)],
+                inHandle:inH,
+                outHandle:outH,
+                buffer:&localBuf,
+                timeout:10
+            )
+            lock.withLock { agyACPThinkingLevel = thinkingLevel }
         }
 
         return (proc, inH, outH, currentSID, currentTurn, localBuf, supportsImage)
@@ -1487,6 +1519,7 @@ final class HarnessRuntime: @unchecked Sendable {
         image:CGImage?,
         isolateNewSession:Bool,
         lineDSL:Bool = false,
+        thinkingLevel:ThinkingLevel = .off,
         onSessionReady:(@Sendable (String) -> Void)? = nil,
         onDelta:(@Sendable (String) -> Void)?
     ) async throws -> String {
@@ -1530,7 +1563,7 @@ final class HarnessRuntime: @unchecked Sendable {
                     }
 
                     do {
-                        let setup = try self.ensureACPSession(bin:bin, model:model, capabilities:capabilities, isolateNewSession:isolateNewSession)
+                        let setup = try self.ensureACPSession(bin:bin, model:model, capabilities:capabilities, isolateNewSession:isolateNewSession, thinkingLevel:thinkingLevel)
                         startedProc = setup.proc
                         localBuf = setup.buffer
                         didUpdateBuf = true
@@ -1652,14 +1685,14 @@ final class HarnessRuntime: @unchecked Sendable {
         let old:Process? = lock.withLock {
             agyStreamCancelled = true
             guard let p = agyProc, target == nil || p === target else {return nil}
-            agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0
+            agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyThinkingLevel = nil; agyTurnCount = 0
             if activeProcess === p {activeProcess = nil}
             return p
         }
         if let old, old.isRunning {old.terminate()}
     }
 
-    private func askAntigravityStreamJSON(bin:String, model:String, capabilities:CLICapabilities?, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true, lineDSL:Bool = false) async throws -> String {
+    private func askAntigravityStreamJSON(bin:String, model:String, capabilities:CLICapabilities?, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true, lineDSL:Bool = false, thinkingLevel:ThinkingLevel = .off) async throws -> String {
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
         let imgFile = writeTempJPEG(image)
         if image != nil && imgFile == nil {throw ModelFailure(description:"Could not prepare the window image for Antigravity.")}
@@ -1695,7 +1728,7 @@ final class HarnessRuntime: @unchecked Sendable {
                     }
                     var startedProc:Process?
                     do {
-                        let (proc, inHandle, outHandle, turnNum, initialBuf) = try self.checkoutAgy(bin:bin, model:chosen, capabilities:capabilities)
+                        let (proc, inHandle, outHandle, turnNum, initialBuf) = try self.checkoutAgy(bin:bin, model:chosen, capabilities:capabilities, thinkingLevel:thinkingLevel)
                         startedProc = proc
                         procBox.set(proc)
                         if Task.isCancelled || procBox.wasCancelled() {
@@ -1798,7 +1831,7 @@ final class HarnessRuntime: @unchecked Sendable {
         let old:Process? = lock.withLock {
             guard target == nil || agyProc === target else {return nil}
             let p = agyProc
-            agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0
+            agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyThinkingLevel = nil; agyTurnCount = 0
             if activeProcess === p {activeProcess = nil}
             return p
         }
@@ -1809,7 +1842,7 @@ final class HarnessRuntime: @unchecked Sendable {
         let old:Process? = lock.withLock {
             guard target == nil || claudeProc === target else {return nil}
             let p = claudeProc
-            claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""; claudeTurnCount = 0
+            claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""; claudeThinkingLevel = .off; claudeTurnCount = 0
             if claudeActiveProc === p {claudeActiveProc = nil}
             if activeProcess === p {activeProcess = nil}
             return p
@@ -1817,8 +1850,8 @@ final class HarnessRuntime: @unchecked Sendable {
         if let old, old.isRunning {old.terminate()}
     }
 
-    private func ensureAgyLocked(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle) {
-        if let p = agyProc, p.isRunning, agyModel == model, let inH = agyIn, let outH = agyOut {
+    private func ensureAgyLocked(bin:String, model:String, capabilities:CLICapabilities?, thinkingLevel:ThinkingLevel = .off) throws -> (Process, FileHandle, FileHandle) {
+        if let p = agyProc, p.isRunning, agyModel == model, agyThinkingLevel == thinkingLevel, let inH = agyIn, let outH = agyOut {
             return (p, inH, outH)
         }
         if let old = agyProc, old.isRunning {old.terminate()}
@@ -1826,7 +1859,7 @@ final class HarnessRuntime: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath:bin)
         proc.currentDirectoryURL = visionDir
         proc.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
-        proc.arguments = Self.agyArguments(model:model, visionDir:visionDir.path, capabilities:capabilities)
+        proc.arguments = Self.agyArguments(model:model, visionDir:visionDir.path, capabilities:capabilities, thinkingLevel:thinkingLevel)
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         proc.standardInput = inPipe
@@ -1840,18 +1873,19 @@ final class HarnessRuntime: @unchecked Sendable {
         agyOut = outPipe.fileHandleForReading
         agyBuffer = Data()
         agyModel = model
+        agyThinkingLevel = thinkingLevel
         agyTurnCount = 0
         agyStreamCancelled = false
         return (proc, inPipe.fileHandleForWriting, outPipe.fileHandleForReading)
     }
 
-    private func ensureAgy(bin:String, model:String, capabilities:CLICapabilities?) throws -> Process {
-        try lock.withLock { try ensureAgyLocked(bin:bin, model:model, capabilities:capabilities).0 }
+    private func ensureAgy(bin:String, model:String, capabilities:CLICapabilities?, thinkingLevel:ThinkingLevel = .off) throws -> Process {
+        try lock.withLock { try ensureAgyLocked(bin:bin, model:model, capabilities:capabilities, thinkingLevel:thinkingLevel).0 }
     }
 
-    private func checkoutAgy(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle, Int, Data) {
+    private func checkoutAgy(bin:String, model:String, capabilities:CLICapabilities?, thinkingLevel:ThinkingLevel = .off) throws -> (Process, FileHandle, FileHandle, Int, Data) {
         try lock.withLock {
-            let (proc, inH, outH) = try ensureAgyLocked(bin:bin, model:model, capabilities:capabilities)
+            let (proc, inH, outH) = try ensureAgyLocked(bin:bin, model:model, capabilities:capabilities, thinkingLevel:thinkingLevel)
             activeProcess = proc
             let turnNum = agyTurnCount
             agyTurnCount += 1
@@ -1866,7 +1900,7 @@ final class HarnessRuntime: @unchecked Sendable {
         return (low.contains("haiku") || low.contains("sonnet")) ? 45 : 75
     }
 
-    private func askClaude(model:String, system:String, context:String, actions:[String], image:CGImage?, onDelta:(@Sendable (String) -> Void)? = nil) async throws -> String {
+    private func askClaude(model:String, system:String, context:String, actions:[String], image:CGImage?, thinkingLevel:ThinkingLevel = .off, onDelta:(@Sendable (String) -> Void)? = nil) async throws -> String {
         guard let bin = binaryResolver(.claudeCode) else {
             throw ModelFailure(description:"Claude Code CLI (claude) not found.")
         }
@@ -1915,7 +1949,7 @@ final class HarnessRuntime: @unchecked Sendable {
                     }
                     var startedProc:Process?
                     do {
-                        let (proc, inHandle, outHandle, initialBuf) = try self.checkoutClaude(bin:bin, model:chosen, capabilities:caps)
+                        let (proc, inHandle, outHandle, initialBuf) = try self.checkoutClaude(bin:bin, model:chosen, capabilities:caps, thinkingLevel:thinkingLevel)
                         startedProc = proc
                         procBox.set(proc)
                         if Task.isCancelled || procBox.wasCancelled() {
@@ -2001,7 +2035,8 @@ final class HarnessRuntime: @unchecked Sendable {
         system:String,
         context:String,
         actions:[String],
-        image:CGImage?
+        image:CGImage?,
+        thinkingLevel:ThinkingLevel = .off
     ) throws -> (stream:AsyncThrowingStream<String, Error>, cancel:@Sendable () -> Void) {
         guard binaryResolver(.claudeCode) != nil else {
             throw ModelFailure(description:"Claude Code CLI (claude) not found.")
@@ -2028,6 +2063,7 @@ final class HarnessRuntime: @unchecked Sendable {
                     context:context,
                     actions:actions,
                     image:image,
+                    thinkingLevel:thinkingLevel,
                     onDelta:{ delta in
                         let halted = box.lock.withLock { () -> Bool in
                             if box.cancelledEarly { return true }
@@ -2060,8 +2096,8 @@ final class HarnessRuntime: @unchecked Sendable {
         return (stream, cancelFn)
     }
 
-    private func ensureClaudeLocked(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle) {
-        if let p = claudeProc, p.isRunning, claudeModel == model, let inH = claudeIn, let outH = claudeOut {
+    private func ensureClaudeLocked(bin:String, model:String, capabilities:CLICapabilities?, thinkingLevel:ThinkingLevel = .off) throws -> (Process, FileHandle, FileHandle) {
+        if let p = claudeProc, p.isRunning, claudeModel == model, claudeThinkingLevel == thinkingLevel, let inH = claudeIn, let outH = claudeOut {
             return (p, inH, outH)
         }
         if let old = claudeProc, old.isRunning {old.terminate()}
@@ -2069,7 +2105,7 @@ final class HarnessRuntime: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath:bin)
         proc.currentDirectoryURL = visionDir
         proc.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
-        proc.arguments = Self.claudeArguments(model:model, capabilities:capabilities)
+        proc.arguments = Self.claudeArguments(model:model, capabilities:capabilities, thinkingLevel:thinkingLevel)
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         proc.standardInput = inPipe
@@ -2083,18 +2119,19 @@ final class HarnessRuntime: @unchecked Sendable {
         claudeOut = outPipe.fileHandleForReading
         claudeBuffer = Data()
         claudeModel = model
+        claudeThinkingLevel = thinkingLevel
         claudeTurnCount = 0
         claudeCancelRequested = false
         return (proc, inPipe.fileHandleForWriting, outPipe.fileHandleForReading)
     }
 
-    private func ensureClaude(bin:String, model:String, capabilities:CLICapabilities?) throws -> Process {
-        try lock.withLock { try ensureClaudeLocked(bin:bin, model:model, capabilities:capabilities).0 }
+    private func ensureClaude(bin:String, model:String, capabilities:CLICapabilities?, thinkingLevel:ThinkingLevel = .off) throws -> Process {
+        try lock.withLock { try ensureClaudeLocked(bin:bin, model:model, capabilities:capabilities, thinkingLevel:thinkingLevel).0 }
     }
 
-    private func checkoutClaude(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle, Data) {
+    private func checkoutClaude(bin:String, model:String, capabilities:CLICapabilities?, thinkingLevel:ThinkingLevel = .off) throws -> (Process, FileHandle, FileHandle, Data) {
         try lock.withLock {
-            let (proc, inH, outH) = try ensureClaudeLocked(bin:bin, model:model, capabilities:capabilities)
+            let (proc, inH, outH) = try ensureClaudeLocked(bin:bin, model:model, capabilities:capabilities, thinkingLevel:thinkingLevel)
             activeProcess = proc
             claudeActiveProc = proc
             claudeTurnCount += 1
@@ -2104,7 +2141,7 @@ final class HarnessRuntime: @unchecked Sendable {
         }
     }
 
-    static func codexExecArguments(model:String, schemaPath:String, outPath:String, imagePath:String?, capabilities:CLICapabilities? = nil) -> [String] {
+    static func codexExecArguments(model:String, schemaPath:String, outPath:String, imagePath:String?, capabilities:CLICapabilities? = nil, thinkingLevel:ThinkingLevel = .off) -> [String] {
         var args = ["exec"]
         if capabilities?.supportsExecEphemeral ?? true {
             args.append("--ephemeral")
@@ -2113,9 +2150,10 @@ final class HarnessRuntime: @unchecked Sendable {
         if capabilities?.supportsExecIgnoreUserConfig ?? true {
             args.append("--ignore-user-config")
         }
+        let codexEffort = ThinkingPolicy.codexEffort(fastestEffort: "low", level: thinkingLevel)
         args += [
             "-s","read-only",
-            "-c","model_reasoning_effort=\"low\"",
+            "-c","model_reasoning_effort=\"\(codexEffort)\"",
             "-m",model
         ]
         if capabilities?.supportsExecOutputSchema ?? true {
@@ -2127,7 +2165,7 @@ final class HarnessRuntime: @unchecked Sendable {
         return args
     }
 
-    private func askCodex(model:String, system:String, context:String, actions:[String], image:CGImage?) async throws -> String {
+    private func askCodex(model:String, system:String, context:String, actions:[String], image:CGImage?, thinkingLevel:ThinkingLevel = .off) async throws -> String {
         guard let bin = binaryResolver(.codexCLI) else {
             throw ModelFailure(description:"Codex CLI not found.")
         }
@@ -2152,7 +2190,8 @@ final class HarnessRuntime: @unchecked Sendable {
             schemaPath:schemaFile.path,
             outPath:outFile.path,
             imagePath:imgFile?.path,
-            capabilities:caps
+            capabilities:caps,
+            thinkingLevel:thinkingLevel
         )
         let prompt = "\(system)\n\n\(batchInstruction(actions:actions))\n\n\(context)"
 

@@ -17,6 +17,8 @@ COMMON_APP_FILES=(
     BlueskiLogo.swift Agent.swift Planner.swift SpeechOutput.swift Providers.swift
     HarnessBrains.swift CodexAppServer.swift ReflexEngine.swift Bridge.swift
     LiveScreenFeed.swift ScreenVideoEncoder.swift MetalInkOverlay.swift FastActionDSL.swift OpenAIResponsesSocket.swift ContinuousLoopController.swift
+    ActionTimeline.swift ActionFeedbackLedger.swift InputAuthorityGate.swift MediaRateAdapter.swift ContinuousMemoryCompactor.swift
+    LocalScreenWatcher.swift ScreenEntitySnapper.swift VoiceSkills.swift ClickGrounderAndLoopBreaker.swift OpenMicAndSpendingGuard.swift SpeechResilience.swift OSActionGraph.swift SemanticPlanRunner.swift DualCortex.swift SpotlightLauncher.swift ReactiveAutopilot.swift LiveExecutionHUD.swift ThinkingPolicy.swift LiveSteering.swift ParameterizedSkillCompiler.swift EpisodicRingBuffer.swift TimeTravelUndo.swift SpatialPrecision.swift OutputBudget.swift
     SoundTriggers.swift VoiceCues.swift
 )
 
@@ -32,19 +34,25 @@ if [ "${SDK_MAJOR:-0}" -ge 27 ] 2>/dev/null; then
 fi
 
 echo "==> Running Commands tests"
-swiftc "${SWIFT_FLAGS[@]}" "$SRC/Commands.swift" "$SRC/Browser.swift" "$SRC/Keys.swift" "$SRC/ReflexEngine.swift" "$SRC/Intelligence.swift" "$SRC/FrameGate.swift" "$SRC/KeychainStore.swift" "$SRC/MacTools.swift" "$TESTS/Tests.swift" -o "$dir/commands"
+swiftc "${SWIFT_FLAGS[@]}" "$SRC/Commands.swift" "$SRC/Browser.swift" "$SRC/Keys.swift" "$SRC/ReflexEngine.swift" "$SRC/SpatialPrecision.swift" "$SRC/Intelligence.swift" "$SRC/FrameGate.swift" "$SRC/KeychainStore.swift" "$SRC/MacTools.swift" "$TESTS/Tests.swift" -o "$dir/commands"
 "$dir/commands"
 echo "==> Running Input tests"
-swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/MetalInkOverlay.swift" "$SRC/Keys.swift" "$SRC/Input.swift" "$TESTS/InputTests.swift" -o "$dir/events"
+swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/MetalInkOverlay.swift" "$SRC/Keys.swift" "$SRC/ActionTimeline.swift" "$SRC/ActionFeedbackLedger.swift" "$SRC/InputAuthorityGate.swift" "$SRC/Input.swift" "$SRC/SpotlightLauncher.swift" "$TESTS/InputTests.swift" -o "$dir/events"
 "$dir/events"
 if [[ "${1:-}" == "--ui" ]]; then
     echo "==> Running AppKit UI tests"
-    swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/Keys.swift" "$SRC/Input.swift" "$TESTS/AppKitTests.swift" -o "$dir/ui"
+    swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/Keys.swift" "$SRC/ActionTimeline.swift" "$SRC/ActionFeedbackLedger.swift" "$SRC/InputAuthorityGate.swift" "$SRC/Input.swift" "$SRC/SpotlightLauncher.swift" "$TESTS/AppKitTests.swift" -o "$dir/ui"
     "$dir/ui"
     echo "==> Running Browser typing tests"
-    swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/Keys.swift" "$SRC/Input.swift" "$SRC/Commands.swift" "$SRC/Browser.swift" "$SRC/ReflexEngine.swift" "$SRC/Intelligence.swift" "$SRC/FrameGate.swift" "$SRC/KeychainStore.swift" "$SRC/MacTools.swift" "$TESTS/BrowserTypingTests.swift" -o "$dir/browser"
+    swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/Keys.swift" "$SRC/ActionTimeline.swift" "$SRC/ActionFeedbackLedger.swift" "$SRC/InputAuthorityGate.swift" "$SRC/Input.swift" "$SRC/SpotlightLauncher.swift" "$SRC/Commands.swift" "$SRC/Browser.swift" "$SRC/ReflexEngine.swift" "$SRC/SpatialPrecision.swift" "$SRC/Intelligence.swift" "$SRC/FrameGate.swift" "$SRC/KeychainStore.swift" "$SRC/MacTools.swift" "$TESTS/BrowserTypingTests.swift" -o "$dir/browser"
     "$dir/browser"
 fi
+echo "==> Running Realtime Engine tests"
+swiftc "${SWIFT_FLAGS[@]}" "${APP_FILES[@]}" "$TESTS/RealtimeEngineTests.swift" -o "$dir/realtime"
+"$dir/realtime"
+echo "==> Running Runtime Feature tests"
+swiftc "${SWIFT_FLAGS[@]}" "${APP_FILES[@]}" "$TESTS/RuntimeFeatureTests.swift" -o "$dir/runtime"
+"$dir/runtime"
 echo "==> Running Voice tests"
 swiftc "${SWIFT_FLAGS[@]}" "${APP_FILES[@]}" "$TESTS/VoiceTests.swift" -o "$dir/voice"
 "$dir/voice"

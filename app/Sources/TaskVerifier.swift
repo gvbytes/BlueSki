@@ -115,7 +115,7 @@ struct BatchExecutionSummary: Equatable, Sendable {
     var truncated:Bool {!skippedSteps.isEmpty}
 }
 
-/// Outcome of Freefall-style AI `step_done` completion verification.
+/// Outcome of AI `step_done` completion verification.
 enum StepDoneVerdict: Equatable, Sendable {
     case verified(reason:String)
     case incomplete(reason:String)
@@ -147,10 +147,10 @@ enum PlannerDoneResolution: Equatable, Sendable {
     case failIncomplete(reason:String)
 }
 
-/// Pure AI-first execution & completion verifier modeled on OpenSky (`codex.js`) + Freefall (`loop.py` / `decide/base.py`):
+/// Pure AI-first execution & completion verifier:
 /// - Zero hardcoded site, route, synonym, or button keyword dictionaries.
 /// - Factual post-action tool feedback (executed steps, any skipped steps after screen change, FrameGate pixel diff,
-///   and Freefall's 4-line OS `sameApp` check after `open`).
+///   and 0 ms OS `sameApp` check after `open`).
 /// - Multimodal AI `step_done` predicate (`FoundationModels` on-device) judges completion on ANY app, site, or language.
 enum TaskVerifier {
     typealias DeciderFn = @Sendable (_ task:String, _ summary:String, _ observation:Observation) async -> StepDoneVerdict
@@ -310,7 +310,7 @@ enum TaskVerifier {
         return nil
     }
 
-    /// Freefall's `_app_check` helper: prefers strict macOS Bundle Identifier equality when available
+    /// Fast OS app check: prefers strict macOS Bundle Identifier equality when available
     /// (distinguishing Chrome vs Chrome Canary, Safari vs Safari Technology Preview, Notes vs Sticky Notes,
     /// Google Drive vs Drive), with clean exact + explicit alias fallback when bundle IDs are absent.
     static func sameApp(_ opened:String, front:String, frontBundleID:String? = nil, expectedBundleID:String? = nil) -> Bool {
@@ -326,7 +326,7 @@ enum TaskVerifier {
         return !a.isEmpty && !b.isEmpty && (appAliases[a] ?? a) == (appAliases[b] ?? b)
     }
 
-    /// Deterministic OS fact check after an explicit `open "AppName"` in Drive mode (Freefall `loop.py:1217`).
+    /// Deterministic OS fact check after an explicit `open "AppName"` in Drive mode.
     static func appCheck(openedApp:String?, frontmostApp:String, frontBundleID:String? = nil, background:Bool, dryRun:Bool) -> String? {
         guard let opened = openedApp, !opened.isEmpty, !background, !dryRun else {return nil}
         guard !sameApp(opened, front:frontmostApp, frontBundleID:frontBundleID) else {return nil}
@@ -383,8 +383,8 @@ enum TaskVerifier {
         return lines.joined(separator:"\n")
     }
 
-    /// Freefall-style AI `step_done` predicate:
-    /// 1) Runs Freefall's 0 ms OS `appCheck` after `open "App"` in Drive mode.
+    /// AI `step_done` predicate:
+    /// 1) Runs the 0 ms OS `appCheck` after `open "App"` in Drive mode.
     /// 2) Uses the user's SAME configured AI provider (OpenAI / OpenRouter / Gemini / Local server via structured JSON
     ///    with screenshot, or on-device Apple Intelligence ONLY when `.apple` is the active brain — never letting a
     ///    tiny 3B local model veto a frontier vision brain like Codex or Gemini Live!).

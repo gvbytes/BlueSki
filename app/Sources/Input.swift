@@ -38,7 +38,7 @@ enum InputFailure: LocalizedError {
     }
 }
 
-/// User-takeover protection (combining OpenSky input-guard + AnyDive Smart bump settling):
+/// User-takeover protection (input guard + smart pointer bump settling):
 /// ignores brief table bumps that settle within 225 ms while immediately yielding to large jumps (>= 120 px),
 /// sustained pointer travel (>= 300 ms), physical clicks, or physical typing.
 struct InputGuard: Sendable {
@@ -272,6 +272,9 @@ struct InputTarget: @unchecked Sendable {
         return CFEqual(el,window)
     }
     func click(_ point:CGPoint, button:MouseButtonKind = .left, clicks:Int = 1) throws {
+        if let denied = InputAuthorityGate.shared.checkDispatch() {
+            throw denied == .userTakeover ? InputFailure.userTakeover : InputFailure.changed
+        }
         try validate()
         if background {
             // Background mode: act via app-targeted AX without moving the real mouse cursor or stealing focus!
@@ -364,11 +367,52 @@ struct InputTarget: @unchecked Sendable {
             if let el1 = elementOrDeepest(at:p1, in:root), isSecure(el1) {throw InputFailure.secure}
             if let el2 = elementOrDeepest(at:p2, in:root), isSecure(el2) {throw InputFailure.secure}
         }
+        // Pre-position pointer at `p1` and let Chromium/web canvases update hover & tool state before mouseDown.
+        let preMove = try Events.move(p1)
+        if background { preMove.postToPid(pid) } else { preMove.post(tap:.cghidEventTap) }
+        try await Task.sleep(nanoseconds: 24_000_000)
+
         let events = try Events.drag(from:p1, to:p2, steps:14, modifiers:modifiers)
         try await Events.dispatchDrag(events) { event in
             if background {event.postToPid(pid)} else {event.post(tap:.cghidEventTap)}
         }
         return (p1, p2)
+    }
+
+    /// Execute a continuous multi-vertex drag path (`p0 -> p1 -> p2 -> ... -> pk`) in one uninterrupted stroke
+    /// with pre-move hover settle at `p0`, vertex lock on `mouseDown`, and clean settle before `mouseUp`.
+    func dragPathNormalized(points:[NormalizedPoint], modifiers:[String] = []) async throws -> [CGPoint] {
+        guard points.count >= 2 else { throw InputFailure.unavailable }
+        try await SpeechHesitationGate.shared.awaitIfHesitating()
+        try validate()
+        guard let bounds = frameOf(window) else { throw InputFailure.changed }
+        let screenPts = points.map { $0.screenPoint(in: bounds) }
+        let unrestricted = SafetyGuard.isUnleashed()
+        if !background {
+            if !unrestricted {
+                if isOccluded(at: screenPts[0]) { throw InputFailure.occluded }
+                for pt in screenPts {
+                    guard bounds.contains(pt) else { throw InputFailure.outside }
+                    var hit: AXUIElement?
+                    if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(pt.x), Float(pt.y), &hit) == .success, let hit, isSecure(hit) {
+                        throw InputFailure.secure
+                    }
+                }
+            }
+        } else if !unrestricted {
+            for pt in screenPts {
+                if let el = elementOrDeepest(at: pt, in: root), isSecure(el) { throw InputFailure.secure }
+            }
+        }
+        let preMove = try Events.move(screenPts[0])
+        if background { preMove.postToPid(pid) } else { preMove.post(tap: .cghidEventTap) }
+        try await Task.sleep(nanoseconds: 24_000_000)
+
+        let events = try Events.dragPath(points: screenPts, modifiers: modifiers)
+        try await Events.dispatchDrag(events) { event in
+            if background { event.postToPid(pid) } else { event.post(tap: .cghidEventTap) }
+        }
+        return screenPts
     }
     func press(_ control:Control) throws -> String {
         try validate()
@@ -610,6 +654,51 @@ struct InputTarget: @unchecked Sendable {
 }
 
 enum Events {
+    /// Tag every BlueSki-synthesized CGEvent so the listen-only takeover tap never confuses
+    /// BlueSki's own input with physical user keyboard/mouse activity.
+    static func tagOwnEvent(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: BlueskiSyntheticEventMarker)
+    }
+
+    /// Post-move pointer convergence wait:
+    /// CGEventPost enqueues moves asynchronously in WindowServer, so wait up to `timeoutMs`
+    /// in 0.5 ms increments for the cursor to arrive within 2 pt before firing a fast click.
+    static func awaitPointerConvergence(to destination: CGPoint, timeoutMs: Int = 40) {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(max(1, min(120, timeoutMs))) / 1000.0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            guard let cur = CGEvent(source: nil)?.location else { return }
+            if abs(cur.x - destination.x) <= 2 && abs(cur.y - destination.y) <= 2 {
+                return
+            }
+            usleep(500)
+        }
+    }
+
+    static func keyEdge(code: CGKeyCode, down: Bool, flags: CGEventFlags = []) throws -> CGEvent {
+        guard let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+            throw InputFailure.unavailable
+        }
+        e.flags = flags
+        tagOwnEvent(e)
+        return e
+    }
+
+    static func mouseEdge(button: MouseButtonKind, down: Bool, at point: CGPoint, flags: CGEventFlags = []) throws -> CGEvent {
+        let evType: CGEventType
+        let cgBtn: CGMouseButton
+        switch button {
+        case .left: evType = down ? .leftMouseDown : .leftMouseUp; cgBtn = .left
+        case .right: evType = down ? .rightMouseDown : .rightMouseUp; cgBtn = .right
+        case .middle: evType = down ? .otherMouseDown : .otherMouseUp; cgBtn = .center
+        }
+        guard let e = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: point, mouseButton: cgBtn) else {
+            throw InputFailure.unavailable
+        }
+        e.flags = flags
+        tagOwnEvent(e)
+        return e
+    }
+
     static func flags(_ shortcut:Shortcut) -> CGEventFlags {
         let map:[String:CGEventFlags] = ["cmd":.maskCommand,"shift":.maskShift,"alt":.maskAlternate,"ctrl":.maskControl]
         return shortcut.modifiers.reduce(CGEventFlags()){$0.union(map[$1] ?? [])}
@@ -618,6 +707,7 @@ enum Events {
         try [true,false].map{ down in
             guard let e = CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down) else {throw InputFailure.unavailable}
             e.flags = flags
+            tagOwnEvent(e)
             if let text {
                 let units = Array(text.utf16)
                 e.keyboardSetUnicodeString(stringLength:units.count,unicodeString:units)
@@ -684,7 +774,8 @@ enum Events {
         guard let event = CGEvent(mouseEventSource:nil, mouseType:.mouseMoved, mouseCursorPosition:point, mouseButton:.left) else {
             throw InputFailure.unavailable
         }
-        event.flags = []
+        event.flags = HoldTracker.shared.activeModifierFlags()
+        tagOwnEvent(event)
         return event
     }
     static func click(_ point:CGPoint, button:CGMouseButton = .left, clicks:Int = 1) throws -> [CGEvent] {
@@ -692,11 +783,13 @@ enum Events {
         let downType:CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
         let upType:CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
         var result:[CGEvent] = []
+        let heldMods = HoldTracker.shared.activeModifierFlags()
         for n in 1...count {
             for kind in [downType, upType] {
                 guard let event = CGEvent(mouseEventSource:nil,mouseType:kind,mouseCursorPosition:point,mouseButton:button) else {throw InputFailure.unavailable}
-                event.flags = []
+                event.flags = heldMods
                 event.setIntegerValueField(.mouseEventClickState,value:Int64(n))
+                tagOwnEvent(event)
                 result.append(event)
             }
         }
@@ -705,6 +798,7 @@ enum Events {
     static func scroll(_ amount:Int,at point:CGPoint) throws -> CGEvent {
         guard let event = CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:Int32(-amount),wheel2:0,wheel3:0) else {throw InputFailure.unavailable}
         event.location = point;event.flags = []
+        tagOwnEvent(event)
         return event
     }
     static let modifierKeyCodes:[String:CGKeyCode] = ["shift":56,"alt":58,"cmd":55,"ctrl":59]
@@ -741,7 +835,20 @@ enum Events {
             default: break
             }
             post(event)
-            if index + 1 < events.count {try await Task.sleep(nanoseconds:10_000_000)}
+            if index + 1 < events.count {
+                let nextType = events[index + 1].type
+                let pauseNs: UInt64
+                if event.type == .leftMouseDown {
+                    // Hold start anchor briefly so web canvases lock pointerdown coordinates accurately.
+                    pauseNs = 20_000_000
+                } else if nextType == .leftMouseUp {
+                    // Hold final drag vertex briefly so canvas endpoint snaps cleanly before mouseUp.
+                    pauseNs = 18_000_000
+                } else {
+                    pauseNs = 10_000_000
+                }
+                try await Task.sleep(nanoseconds: pauseNs)
+            }
         }
     }
 
@@ -753,29 +860,73 @@ enum Events {
         for code in modCodes {
             guard let kDown = CGEvent(keyboardEventSource:nil, virtualKey:code, keyDown:true) else {throw InputFailure.unavailable}
             kDown.flags = flags
+            tagOwnEvent(kDown)
             out.append(kDown)
         }
         guard let down = CGEvent(mouseEventSource:nil, mouseType:.leftMouseDown, mouseCursorPosition:p1, mouseButton:.left) else {throw InputFailure.unavailable}
         down.flags = flags
+        tagOwnEvent(down)
         out.append(down)
-        for i in 1...n {
-            let t = CGFloat(i) / CGFloat(n)
-            let pt = CGPoint(x:p1.x + (p2.x - p1.x) * t, y:p1.y + (p2.y - p1.y) * t)
-            guard let move = CGEvent(mouseEventSource:nil, mouseType:.leftMouseDragged, mouseCursorPosition:pt, mouseButton:.left) else {throw InputFailure.unavailable}
+        for wp in ActionTimeline.interpolate(points:[p1, p2], durationMs:max(32, n * 16)) {
+            guard let move = CGEvent(mouseEventSource:nil, mouseType:.leftMouseDragged, mouseCursorPosition:wp.point, mouseButton:.left) else {throw InputFailure.unavailable}
             move.flags = flags
+            tagOwnEvent(move)
             out.append(move)
         }
         guard let up = CGEvent(mouseEventSource:nil, mouseType:.leftMouseUp, mouseCursorPosition:p2, mouseButton:.left) else {throw InputFailure.unavailable}
         up.flags = flags
+        tagOwnEvent(up)
         out.append(up)
         for code in modCodes.reversed() {
             guard let kUp = CGEvent(keyboardEventSource:nil, virtualKey:code, keyDown:false) else {throw InputFailure.unavailable}
             kUp.flags = []
+            tagOwnEvent(kUp)
             out.append(kUp)
         }
         return out
     }
-    /// Trackpad-style ease-out pixel scroll burst (inspired by Benson `scrollSmooth`):
+
+    /// Build a single continuous mouse-down gesture through 2+ vertices (`p0 -> p1 -> ... -> pk`).
+    static func dragPath(points:[CGPoint], stepsPerSegment:Int = 8, modifiers:[String] = []) throws -> [CGEvent] {
+        guard points.count >= 2 else { throw InputFailure.unavailable }
+        let n = max(2, min(stepsPerSegment, 20))
+        let flags = modifierFlags(modifiers)
+        let modCodes = modifiers.compactMap { modifierKeyCodes[$0] }
+        var out:[CGEvent] = []
+        for code in modCodes {
+            guard let kDown = CGEvent(keyboardEventSource:nil, virtualKey:code, keyDown:true) else { throw InputFailure.unavailable }
+            kDown.flags = flags
+            tagOwnEvent(kDown)
+            out.append(kDown)
+        }
+        let first = points[0]
+        guard let down = CGEvent(mouseEventSource:nil, mouseType:.leftMouseDown, mouseCursorPosition:first, mouseButton:.left) else { throw InputFailure.unavailable }
+        down.flags = flags
+        tagOwnEvent(down)
+        out.append(down)
+        for segIdx in 0..<(points.count - 1) {
+            let a = points[segIdx], b = points[segIdx + 1]
+            for wp in ActionTimeline.interpolate(points:[a, b], durationMs:max(24, n * 12)) {
+                guard let move = CGEvent(mouseEventSource:nil, mouseType:.leftMouseDragged, mouseCursorPosition:wp.point, mouseButton:.left) else { throw InputFailure.unavailable }
+                move.flags = flags
+                tagOwnEvent(move)
+                out.append(move)
+            }
+        }
+        let last = points[points.count - 1]
+        guard let up = CGEvent(mouseEventSource:nil, mouseType:.leftMouseUp, mouseCursorPosition:last, mouseButton:.left) else { throw InputFailure.unavailable }
+        up.flags = flags
+        tagOwnEvent(up)
+        out.append(up)
+        for code in modCodes.reversed() {
+            guard let kUp = CGEvent(keyboardEventSource:nil, virtualKey:code, keyDown:false) else { throw InputFailure.unavailable }
+            kUp.flags = []
+            tagOwnEvent(kUp)
+            out.append(kUp)
+        }
+        return out
+    }
+    /// Trackpad-style ease-out pixel scroll burst:
     /// front-loads motion at millisecond 0 and optionally restores the physical pointer afterwards.
     static func scrollSmooth(
         totalPixelsY:Int,
@@ -858,11 +1009,13 @@ enum Events {
         }
     }
 
-    /// Release all modifier keys cleanly on emergency Double-Esc stop so no modifier stays stuck.
+    /// Release all tracked held keys/buttons and modifier keys cleanly on pause/stop/takeover.
     static func releaseAllModifiers() {
+        _ = HoldTracker.shared.releaseAll()
         for code:CGKeyCode in [55, 54, 56, 60, 58, 61, 59, 62] {
             if let up = CGEvent(keyboardEventSource:nil, virtualKey:code, keyDown:false) {
                 up.flags = []
+                tagOwnEvent(up)
                 up.post(tap:.cghidEventTap)
             }
         }

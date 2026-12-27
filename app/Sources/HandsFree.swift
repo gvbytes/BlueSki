@@ -24,8 +24,8 @@ import Foundation
         switch command {
         case .open, .visit:
             return "Context changed. \(remaining) steps remain unexecuted. Inspect the new window and replan only those steps."
-        case .dragXY:
-            return "Canvas drag finished. \(remaining) steps remain unexecuted. Inspect the updated canvas before continuing."
+        case .dragXY, .pathXY:
+            return "Canvas drag finished. \(remaining) steps remain unexecuted. Inspect the updated canvas and spatial_anchors before continuing."
         default:return nil
         }
     }
@@ -554,12 +554,32 @@ import Foundation
                 return
             }
             listening = true
+            self.earlyPrefetchedApps.removeAll()
             await voice.start(update:{ [weak self] words in
                 guard let self,self.turn == token else {return}
                 self.heard = words
                 if !interrupt {
                     let pureScrollActive = self.processLiveScrollPartial(words, token:token)
                     if !pureScrollActive {
+                        if self.executionMode.allowsChanges && self.autoRun && !self.busy && self.pending == nil,
+                           let appName = EarlyAppPrefetch.detectAppToPrefetch(partialTranscript: words, installed: { appURL($0) != nil }) {
+                            let key = appName.lowercased()
+                            if self.earlyPrefetchedApps.insert(key).inserted,
+                               let url = appURL(appName),
+                               let bundle = Bundle(url: url),
+                               !WindowReader.excluded(bundle.bundleIdentifier),
+                               self.target?.bundleIdentifier != bundle.bundleIdentifier {
+                                self.ownLaunch = true
+                                let cfg = NSWorkspace.OpenConfiguration()
+                                cfg.activates = true
+                                NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] _, _ in
+                                    Task { @MainActor [weak self] in
+                                        try? await Task.sleep(nanoseconds: 300_000_000)
+                                        self?.ownLaunch = false
+                                    }
+                                }
+                            }
+                        }
                         SpeculativeEngine.shared.onPartialSpeech(words, session:self)
                         self.handleLiveDictationUpdate(words, token:token)
                         self.handleContinuousSpeechChunk(words, token:token)
@@ -651,27 +671,8 @@ import Foundation
                     guard self.busy,self.goal != nil else {return}
                     switch result {
                     case .words(let words):
-                        let action = VoiceTurn.decide(words,waiting:false)
-                        if action == .stop || action == .cancel {self.stop("Stopped.");return}
-                        if VoiceTurn.isPauseCommand(words) {
-                            self.pauseTask()
-                            return
-                        }
-                        if VoiceTurn.isStatusQuestion(words) {
-                            let doneCount = self.goal?.actionsCompleted ?? self.goal?.history.count ?? 0
-                            self.status = "Working · \(doneCount) actions completed."
-                            self.resumeVoice(interrupt:true)
-                            return
-                        }
-                        if let revised = VoiceTurn.revision(words) {
-                            let prefix = self.goal?.partialTypedPrefix ?? ""
-                            self.pauseTask("Updating request…")
-                            self.handsFree = true
-                            if prefix.isEmpty {
-                                self.steerPausedGoal(revised)
-                            } else {
-                                self.steerPausedGoal(revised + " (Keep/check already typed prefix: \"\(prefix)\")")
-                            }
+                        if !self.steerActiveGoal(words) {
+                            // Task stopped or paused — do not re-arm interrupt mic if stopped.
                             return
                         }
                     case .error: self.handsFree = false;return
@@ -693,12 +694,30 @@ import Foundation
         defer {if keepListening && handsFree {resumeVoice()}}
         switch result {
         case .idle:
+            if keepListening, let ending = openMicWindow.ending() {
+                handsFree = false
+                pauseVoice()
+                status = ending == .conversation
+                    ? "Standing by (room conversation). Press ⌥ Space when ready."
+                    : "Standing by after idle window. Press ⌥ Space when ready."
+                if !expanded {flashToast(duration:2.0)}
+                return
+            }
             if !keepListening {status = "Ready."; if !expanded {flashToast(duration:1.2)}}
             return
         case .error(let message):stop(message)
         case .words(let words):
             let waiting = pending != nil
-            if quietActions && keepListening && !waiting && ReplyPolicy.isFiller(words) {return}
+            if quietActions && keepListening && !waiting && ReplyPolicy.isFiller(words) {
+                openMicWindow.recordSideTalk()
+                if openMicWindow.ending() == .conversation {
+                    handsFree = false
+                    pauseVoice()
+                    status = "Standing by (room conversation). Press ⌥ Space when ready."
+                    if !expanded {flashToast(duration:2.0)}
+                }
+                return
+            }
             if !waiting && hasPausedGoal {
                 if VoiceTurn.isResumeCommand(words) {
                     resumePausedGoal()
@@ -748,7 +767,39 @@ import Foundation
             case .repeatPrompt:status = waiting ? "Say just “confirm” or “cancel”." : "Ready for another command."
             case .confirm:
                 confirm()
-            case .run(let value):submit(value)
+            case .run(let value):
+                let cached = freshCache(pid: target?.processIdentifier ?? 0, maxAge: 3.0)
+                let menuTitles: [String] = {
+                    guard let app = target, trusted else { return [] }
+                    return OSActionGraph.harvestMenuActions(pid: app.processIdentifier, bundleID: app.bundleIdentifier, unleashed: unleashed).map(\.title)
+                }()
+                let liveLabels = (cached?.controls ?? controls).map(\.label) + menuTitles
+                let liveOCR = (cached?.ocr ?? []).map(\.text)
+                let entities = ScreenEntitySnapper.extractEntities(
+                    axLabels: liveLabels,
+                    windowTitle: target?.localizedName,
+                    extraNames: liveOCR.filter { $0.split(whereSeparator: \.isWhitespace).count <= 2 }
+                )
+                let captured = voice.latestCaptureBundle
+                let bundle = captured.primary.isEmpty
+                    ? SpeechCaptureBundle(primary: value, alternatives: [], segments: [])
+                    : SpeechCaptureBundle(primary: value, alternatives: captured.alternatives, segments: captured.segments)
+                let resolved = SpeechLatticeResolver.resolve(
+                    bundle: bundle,
+                    entities: entities,
+                    skillNames: RoutineStore.shared.allRoutines().map(\.name),
+                    installed: { appURL($0) != nil }
+                )
+                if !waiting && OpenMicWindow.isSleepCommand(resolved.text) {
+                    handsFree = false
+                    pauseVoice()
+                    lastASRUncertaintyNote = nil
+                    status = "Standing by. Press ⌥ Space when ready."
+                    if !expanded {flashToast(duration:2.0)}
+                    return
+                }
+                lastASRUncertaintyNote = resolved.uncertaintyNote
+                submit(resolved.text)
             }
         }
     }

@@ -253,13 +253,22 @@ enum StreamPlanner {
         system: String,
         context: String,
         actions: [String],
-        image: CGImage?
+        image: CGImage?,
+        thinkingLevel: ThinkingLevel = .off,
+        maxOutputTokens: Int? = nil
     ) throws -> URLRequest {
-        let req = try config.payload(system: system, context: context, actions: actions, image: image)
+        let req = try config.payload(
+            system: system,
+            context: context,
+            actions: actions,
+            image: image,
+            thinkingLevel: thinkingLevel,
+            maxOutputTokens: maxOutputTokens
+        )
         return try enableSSE(on: req, backend: config.backend)
     }
 
-    /// Stream ultra-short Skydive-style line commands (`move`, `click`, `type`, `scroll`, `sleep`, `confirm`, `ink`, `done`, `noop`)
+    /// Stream ultra-short line commands (`move`, `click`, `type`, `scroll`, `sleep`, `confirm`, `ink`, `done`, `noop`)
     /// over persistent WebSocket (OpenAI), HTTP/2 SSE (OpenRouter/Gemini/Local), or warm Antigravity ACP.
     /// Each command item is passed to `onItem` the instant its newline arrives; return `false` to halt early.
     @MainActor
@@ -269,9 +278,12 @@ enum StreamPlanner {
         messages: [ModelConfig.LoopMessage],
         promptCacheKey: String,
         allowedActions: [String] = FastActionDSL.allLoopActions,
+        thinkingLevel: ThinkingLevel = .off,
+        silentAction: Bool = false,
         onItem: @escaping @MainActor (FastStreamItem) async throws -> Bool
     ) async throws -> (rawText: String, emitted: Int) {
-        var extractor = StreamingLineActionExtractor(allowedActions: allowedActions)
+        var extractor = StreamingLineActionExtractor(allowedActions: allowedActions, earlyCutDone: silentAction)
+        let maxTokens = OutputBudget.maxOutputTokens(silentAction: silentAction, thinkingLevel: thinkingLevel, lineDSL: true)
         var emittedCount = 0
         var haltedEarly = false
 
@@ -298,7 +310,9 @@ enum StreamPlanner {
                 promptText: latestText,
                 image: latestImg,
                 promptCacheKey: promptCacheKey,
-                preferNoReasoning: true
+                preferNoReasoning: thinkingLevel != .deep,
+                thinkingLevel: thinkingLevel,
+                maxOutputTokens: maxTokens
             )
             for try await delta in stream {
                 try Task.checkCancellation()
@@ -316,7 +330,8 @@ enum StreamPlanner {
                 context: transcript,
                 actions: allowedActions,
                 image: latestImg,
-                lineDSL: true
+                lineDSL: true,
+                thinkingLevel: thinkingLevel
             )
             do {
                 for try await delta in stream {
@@ -341,7 +356,9 @@ enum StreamPlanner {
                     fastLoop: true,
                     promptCacheKey: promptCacheKey,
                     structuredJSON: false,
-                    disableReasoningParam: disableReasoning
+                    disableReasoningParam: disableReasoning,
+                    thinkingLevel: thinkingLevel,
+                    maxOutputTokens: maxTokens
                 )
                 let req = try enableSSE(on: rawReq, backend: config.backend)
                 let (bytes, response) = try await ModelConfig.http.bytes(for: req)
@@ -355,7 +372,7 @@ enum StreamPlanner {
                     let bodyText = String(data: errData, encoding: .utf8) ?? ""
                     let lower = bodyText.lowercased()
                     if attempt == 0 && !disableReasoning && (code == 400 || code == 422) &&
-                        (lower.contains("thinking") || lower.contains("reasoning") || lower.contains("effort")) {
+                        (lower.contains("think") || lower.contains("reasoning") || lower.contains("effort")) {
                         disableReasoning = true
                         continue
                     }
@@ -405,9 +422,11 @@ enum StreamPlanner {
         context: String,
         actions: [String],
         image: CGImage?,
+        thinkingLevel: ThinkingLevel = .off,
+        maxOutputTokens: Int? = nil,
         onStep: @escaping @MainActor (Decision, Int) async throws -> Bool
     ) async throws -> (note: String, emitted: Int) {
-        let req = try streamingRequest(config: config, system: system, context: context, actions: actions, image: image)
+        let req = try streamingRequest(config: config, system: system, context: context, actions: actions, image: image, thinkingLevel: thinkingLevel, maxOutputTokens: maxOutputTokens)
         let (bytes, response) = try await ModelConfig.http.bytes(for: req)
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
@@ -496,6 +515,7 @@ enum StreamPlanner {
         context: String,
         actions: [String],
         image: CGImage?,
+        thinkingLevel: ThinkingLevel = .off,
         onStep: @escaping @MainActor (Decision, Int) async throws -> Bool
     ) async throws -> (note: String, emitted: Int) {
         let (stream, cancelStream) = try HarnessRuntime.shared.startAntigravityStream(
@@ -503,7 +523,8 @@ enum StreamPlanner {
             system: system,
             context: context,
             actions: actions,
-            image: image
+            image: image,
+            thinkingLevel: thinkingLevel
         )
         var extractor = StreamingStepExtractor(allowedActions: actions, maxSteps: 4)
         var stepIndex = 0
@@ -551,6 +572,7 @@ enum StreamPlanner {
         context: String,
         actions: [String],
         image: CGImage?,
+        thinkingLevel: ThinkingLevel = .off,
         onStep: @escaping @MainActor (Decision, Int) async throws -> Bool
     ) async throws -> (note: String, emitted: Int) {
         let (stream, cancelStream) = try HarnessRuntime.shared.startClaudeStream(
@@ -558,7 +580,8 @@ enum StreamPlanner {
             system: system,
             context: context,
             actions: actions,
-            image: image
+            image: image,
+            thinkingLevel: thinkingLevel
         )
         var extractor = StreamingStepExtractor(allowedActions: actions, maxSteps: 4)
         var stepIndex = 0

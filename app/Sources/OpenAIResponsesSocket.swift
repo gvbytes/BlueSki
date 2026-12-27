@@ -56,7 +56,8 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
         imageBase64JPEG: String?,
         previousResponseID: String?,
         promptCacheKey: String?,
-        reasoningEffort: String? = "none"
+        reasoningEffort: String? = "none",
+        maxOutputTokens: Int? = nil
     ) throws -> Data {
         var content: [[String: Any]] = [["type": "input_text", "text": promptText]]
         if let imageBase64JPEG, !imageBase64JPEG.isEmpty {
@@ -77,6 +78,9 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
         }
         if let effort = reasoningEffort, !effort.isEmpty {
             frame["reasoning"] = ["effort": effort]
+        }
+        if let maxOutputTokens, maxOutputTokens > 0 {
+            frame["max_output_tokens"] = maxOutputTokens
         }
         if let prev = previousResponseID, !prev.isEmpty {
             frame["previous_response_id"] = prev
@@ -150,7 +154,9 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
         promptText: String,
         image: CGImage?,
         promptCacheKey: String,
-        preferNoReasoning: Bool = true
+        preferNoReasoning: Bool = true,
+        thinkingLevel: ThinkingLevel = .off,
+        maxOutputTokens: Int? = nil
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let runner = Task {
@@ -162,7 +168,9 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
                         promptText: promptText,
                         image: image,
                         promptCacheKey: promptCacheKey,
-                        preferNoReasoning: preferNoReasoning
+                        preferNoReasoning: preferNoReasoning,
+                        thinkingLevel: thinkingLevel,
+                        maxOutputTokens: maxOutputTokens
                     ) { delta in
                         continuation.yield(delta)
                     }
@@ -179,7 +187,7 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
         }
     }
 
-    private func ensureSocket(apiKey: String, model: String, instructions: String, cacheKey: String) throws -> (task: URLSessionWebSocketTask, chainID: String?, effort: String?) {
+    private func ensureSocket(apiKey: String, model: String, instructions: String, cacheKey: String, desiredEffort: String?) throws -> (task: URLSessionWebSocketTask, chainID: String?, effort: String?) {
         let keyHash = apiKey.hashValue
         let now = ProcessInfo.processInfo.systemUptime
         return try lock.withLock {
@@ -193,7 +201,7 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
                 old?.cancel(with: .goingAway, reason: nil)
             } else if contextChanged {
                 previousResponseID = nil
-                activeReasoningEffort = "none"
+                activeReasoningEffort = desiredEffort
             }
 
             if ws == nil {
@@ -203,7 +211,7 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
                 ws = task
                 openedAt = now
                 activeKeyHash = keyHash
-                activeReasoningEffort = "none"
+                activeReasoningEffort = desiredEffort
             }
             activeModel = model
             activeInstructions = instructions
@@ -221,14 +229,17 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
         image: CGImage?,
         promptCacheKey: String,
         preferNoReasoning: Bool,
+        thinkingLevel: ThinkingLevel = .off,
+        maxOutputTokens: Int? = nil,
         onDelta: (String) -> Void
     ) async throws {
         let imgB64 = image.flatMap { WindowReader.jpegData($0, quality: 0.82)?.base64EncodedString() }
+        let desiredEffort: String? = (thinkingLevel == .deep) ? "high" : (preferNoReasoning ? "none" : nil)
         var attempts = 0
         while attempts < 3 {
             attempts += 1
-            let conn = try ensureSocket(apiKey: apiKey, model: model, instructions: instructions, cacheKey: promptCacheKey)
-            let effort = preferNoReasoning ? conn.effort : nil
+            let conn = try ensureSocket(apiKey: apiKey, model: model, instructions: instructions, cacheKey: promptCacheKey, desiredEffort: desiredEffort)
+            let effort = conn.effort
             let frameData = try Self.buildRequestFrame(
                 model: model,
                 instructions: instructions,
@@ -236,7 +247,8 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
                 imageBase64JPEG: imgB64,
                 previousResponseID: conn.chainID,
                 promptCacheKey: promptCacheKey,
-                reasoningEffort: effort
+                reasoningEffort: effort,
+                maxOutputTokens: maxOutputTokens
             )
             guard let frameString = String(data: frameData, encoding: .utf8) else {
                 throw AgentError.invalid

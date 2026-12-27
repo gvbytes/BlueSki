@@ -444,13 +444,19 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private lazy var ciContext = CIContext()
     private let coordinator = FrameFeedCoordinator()
     private let videoEncoder = ScreenVideoEncoder(maxInFlight: 2)
+    private let rateAdapter = MediaRateAdapter(maxFPS: 12, maxQuality: 0.82)
     private var videoTransport: LiveVideoTransport?
     private var videoTransportNeedsKeyFrame = true
     private var stream: SCStream?
+    private var activeFilter: SCContentFilter?
+    private var activeConfig: SCStreamConfiguration?
     private var activePID: pid_t = 0
     private var activeWindowID: CGWindowID = 0
     private var activeBundleID: String?
     private var activeMaxEdge: CGFloat = 1560
+    private var lastCompleteNs: UInt64 = 0
+    private var lastIdleNs: UInt64 = 0
+    private var refreshingIdle = false
     private var starting = false
 
     private override init() {
@@ -473,6 +479,34 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         videoEncoder.currentStats
     }
 
+    var rateStatus: MediaRateAdapter.Status {
+        rateAdapter.status
+    }
+
+    func updateRateMetrics(sentFrames: Int, readyFrames: Int?, queuedBytes: Int = 0, controlRttMs: Int? = nil) {
+        let nowNs = Int64(DispatchTime.now().uptimeNanoseconds)
+        let rttNs = controlRttMs.map { Int64(max(0, $0)) * 1_000_000 }
+        rateAdapter.update(
+            nowNs: nowNs,
+            sample: MediaRateAdapter.Sample(
+                sentFrames: sentFrames,
+                readyFrames: readyFrames,
+                queuedBytes: queuedBytes,
+                controlRttNs: rttNs
+            )
+        )
+    }
+
+    /// Validate ScreenCaptureKit sample PTS against the host monotonic clock.
+    static func validatedSampleTimeMs(_ sampleBuffer: CMSampleBuffer, fallbackMs: Int64 = ChangedFrameBuffer.uptimeMs()) -> Int64 {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isNumeric else { return fallbackMs }
+        let ns = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .roundTowardZero).value
+        let nowNs = Int64(DispatchTime.now().uptimeNanoseconds)
+        guard ns > 0, ns <= nowNs, nowNs - ns < 5_000_000_000 else { return fallbackMs }
+        return ns / 1_000_000
+    }
+
     /// Attach an optional clean-room `LiveVideoTransport` to receive hardware VideoToolbox H.264 Annex-B
     /// and RFC 6184 RTP payloads for changed frames. Pass `nil` to detach and release encoder resources.
     func attachVideoTransport(_ transport: LiveVideoTransport?) {
@@ -491,6 +525,7 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func setPrivacyPaused(_ paused: Bool) {
         coordinator.setPrivacyPaused(paused)
+        EpisodicRingBuffer.shared.setPrivacyPaused(paused)
         if paused {
             lock.withLock { videoTransportNeedsKeyFrame = true }
             videoEncoder.invalidate()
@@ -515,7 +550,16 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func ingestExternal(image: CGImage, pid: pid_t, windowID: CGWindowID, bundleID: String? = nil, receivedAtMs: Int64 = ChangedFrameBuffer.uptimeMs()) -> CapturedFrame? {
         guard !WindowReader.excluded(bundleID), let grid = FrameGate.sample(image) else { return nil }
         let kept = coordinator.ingest(pid: pid, windowID: windowID, image: image, grid: grid, nowMs: receivedAtMs)
-        if kept != nil {
+        if let kept {
+            EpisodicRingBuffer.shared.ingest(
+                sequence: kept.sequence,
+                pid: kept.pid,
+                bundleID: bundleID,
+                windowID: kept.windowID,
+                change: kept.change,
+                image: kept.image,
+                grid: kept.grid
+            )
             encodeForAttachedTransport(pixelBuffer: nil, image: image, ptsMs: receivedAtMs)
         }
         return kept
@@ -649,10 +693,15 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let installed = lock.withLock { () -> Bool in
             guard !coordinator.isPrivacyPaused else { return false }
             stream = scStream
+            activeFilter = filter
+            activeConfig = cfg
             activePID = pid
             activeWindowID = winID
             activeBundleID = scWin.owningApplication?.bundleIdentifier ?? bundleID
             activeMaxEdge = maxEdge
+            lastCompleteNs = 0
+            lastIdleNs = 0
+            refreshingIdle = false
             return true
         }
         if !installed {
@@ -664,12 +713,18 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let oldStream: SCStream? = lock.withLock {
             let s = stream
             stream = nil
+            activeFilter = nil
+            activeConfig = nil
             activePID = 0
             activeWindowID = 0
             activeBundleID = nil
+            lastCompleteNs = 0
+            lastIdleNs = 0
+            refreshingIdle = false
             videoTransportNeedsKeyFrame = true
             return s
         }
+        rateAdapter.reset()
         videoEncoder.invalidate()
         coordinator.clear()
         if let oldStream {
@@ -750,9 +805,49 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard type == .screen, sampleBuffer.isValid else { return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let statusRaw = attachments.first?[SCStreamFrameInfo.status] as? Int,
-           let frameStatus = SCFrameStatus(rawValue: statusRaw),
-           frameStatus != .complete {
-            return
+           let frameStatus = SCFrameStatus(rawValue: statusRaw) {
+            switch frameStatus {
+            case .complete:
+                break
+            case .idle:
+                // Static screens often emit `.idle` with zero pixel buffers. Trigger a one-shot
+                // SCScreenshotManager refresh if >750 ms elapsed since the last complete frame.
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let refreshCtx: (SCContentFilter, SCStreamConfiguration, pid_t, CGWindowID, String?)? = lock.withLock {
+                    guard self.stream === stream, !coordinator.isPrivacyPaused else { return nil }
+                    lastIdleNs = nowNs
+                    guard lastCompleteNs != 0,
+                          nowNs &- lastCompleteNs > 750_000_000,
+                          !refreshingIdle,
+                          let f = activeFilter, let c = activeConfig else { return nil }
+                    refreshingIdle = true
+                    return (f, c, activePID, activeWindowID, activeBundleID)
+                }
+                if let ctx = refreshCtx {
+                    SCScreenshotManager.captureSampleBuffer(contentFilter: ctx.0, configuration: ctx.1) { [weak self] sample, _ in
+                        guard let self else { return }
+                        defer { self.lock.withLock { self.refreshingIdle = false } }
+                        guard let sample, let pb = CMSampleBufferGetImageBuffer(sample) else { return }
+                        let w = CVPixelBufferGetWidth(pb)
+                        let h = CVPixelBufferGetHeight(pb)
+                        guard w >= 64, h >= 64 else { return }
+                        let ci = CIImage(cvPixelBuffer: pb)
+                        guard let cg = self.ciContext.createCGImage(ci, from: CGRect(x: 0, y: 0, width: w, height: h)) else { return }
+                        let tsMs = Self.validatedSampleTimeMs(sample)
+                        if let kept = self.ingestExternal(image: cg, pid: ctx.2, windowID: ctx.3, bundleID: ctx.4, receivedAtMs: tsMs) {
+                            let capNs = DispatchTime.now().uptimeNanoseconds
+                            self.lock.withLock { self.lastCompleteNs = capNs }
+                            InputAuthorityGate.shared.bindFrame(seq: kept.sequence, capturedNs: capNs, layoutHash: Int(w &* 31 &+ h))
+                        }
+                    }
+                }
+                return
+            case .blank, .suspended, .stopped:
+                coordinator.noteError("Screen stream suspended or stopped.")
+                return
+            default:
+                return
+            }
         }
 
         let target: (pid: pid_t, winID: CGWindowID, bundleID: String?)? = lock.withLock {
@@ -760,7 +855,9 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             return (activePID, activeWindowID, activeBundleID)
         }
         guard let target, !WindowReader.excluded(target.bundleID) else { return }
-        let receivedMs = ChangedFrameBuffer.uptimeMs()
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        guard rateAdapter.admit(capturedNs: Int64(nowNs)) else { return }
+        let receivedMs = Self.validatedSampleTimeMs(sampleBuffer)
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
@@ -772,9 +869,23 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             return
         }
 
-        let stillActive = lock.withLock { self.stream === stream && !coordinator.isPrivacyPaused }
+        let stillActive = lock.withLock { () -> Bool in
+            guard self.stream === stream && !coordinator.isPrivacyPaused else { return false }
+            lastCompleteNs = nowNs
+            return true
+        }
         guard stillActive else { return }
-        if coordinator.ingest(pid: target.pid, windowID: target.winID, image: cgImg, grid: grid, nowMs: receivedMs) != nil {
+        if let kept = coordinator.ingest(pid: target.pid, windowID: target.winID, image: cgImg, grid: grid, nowMs: receivedMs) {
+            InputAuthorityGate.shared.bindFrame(seq: kept.sequence, capturedNs: nowNs, layoutHash: Int(w &* 31 &+ h))
+            EpisodicRingBuffer.shared.ingest(
+                sequence: kept.sequence,
+                pid: kept.pid,
+                bundleID: target.bundleID,
+                windowID: kept.windowID,
+                change: kept.change,
+                image: kept.image,
+                grid: kept.grid
+            )
             encodeForAttachedTransport(pixelBuffer: pb, image: cgImg, ptsMs: receivedMs)
         }
     }

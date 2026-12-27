@@ -35,7 +35,7 @@ struct FrameChange: Equatable, Sendable {
     }
 }
 
-/// Ultra-fast (< 1 ms) 256×160 grayscale luma diff detector (inspired by Freefall's FrameGate).
+/// Ultra-fast (< 1 ms) 256×160 grayscale luma diff detector.
 /// Replaces blind post-action sleeps with true visual change detection & no-op click detection.
 struct FrameGate: Sendable {
     static let cols = 256

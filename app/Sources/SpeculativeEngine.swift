@@ -43,6 +43,32 @@ enum ModelRouter {
         }
         return .tier3Frontier
     }
+
+    /// Decide whether to invoke BlueSki's ~350 ms on-device System-1 Fast Hand (Apple Intelligence, $0, zero thinking)
+    /// BEFORE waking up a slower thinking brain (Antigravity / Codex / Claude). Works in BOTH native apps AND browsers
+    /// whenever live AX controls or OCR are available.
+    static func shouldTryFastHand(
+        request: String,
+        hasControls: Bool,
+        hasOCR: Bool,
+        asrUncertain: Bool,
+        localBrainAvailable: Bool,
+        provider: ModelConfig
+    ) -> Bool {
+        guard localBrainAvailable, provider.backend != .apple, !provider.usesLiveMultimodal else { return false }
+        guard hasControls || hasOCR || asrUncertain else { return false }
+        let low = request.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !low.isEmpty else { return false }
+        if Planner.isPureQuestion(low) || Planner.isLocateQuery(low) || Command.isGenerativeWrite(low) { return false }
+        let complexMarkers = [
+            " and then ", " then ", " summarize ", " explain ", " compare ", " analyze ",
+            " every ", " all my ", " diary ", " camera ", " screenshot ", " write a ", " draft a ",
+            " commit", " code ", " refactor ", " debug "
+        ]
+        if complexMarkers.contains(where: low.contains) { return false }
+        let words = low.split(whereSeparator: \.isWhitespace)
+        return words.count >= 1 && words.count <= 12
+    }
 }
 
 /// Read-only speculative preparation snapshot built while the user is still speaking.
@@ -103,13 +129,40 @@ struct SpeculativeDraft: @unchecked Sendable {
         snapshot = nil
     }
 
-    static func normalizeCommand(_ raw:String) -> String {
+    nonisolated static func normalizeCommand(_ raw:String) -> String {
         let punct = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
         return raw.lowercased()
             .split(whereSeparator:{ $0.isWhitespace })
             .map { $0.trimmingCharacters(in:punct) }
             .filter { !$0.isEmpty }
             .joined(separator:" ")
+    }
+
+    private nonisolated static let draftFillerWords: Set<String> = [
+        "uh", "um", "uhh", "umm", "erm", "please", "hey", "okay", "ok", "just", "now", "blueski"
+    ]
+
+    /// True when a final spoken command is equivalent to a pre-started speculative draft
+    /// (ignoring leading/trailing polite filler words, minor punctuation edits, or trailing plural drift).
+    nonisolated static func draftsEquivalent(_ a: String, _ b: String) -> Bool {
+        let na = normalizeCommand(a)
+        let nb = normalizeCommand(b)
+        guard !na.isEmpty, !nb.isEmpty else { return false }
+        if na == nb { return true }
+        let ta = na.split(separator: " ").map(String.init).filter { !draftFillerWords.contains($0) }
+        let tb = nb.split(separator: " ").map(String.init).filter { !draftFillerWords.contains($0) }
+        guard !ta.isEmpty, !tb.isEmpty else { return false }
+        if ta == tb { return true }
+        guard ta.count >= 4, tb.count >= 4, ta.first == tb.first, abs(ta.count - tb.count) <= 1 else {
+            return false
+        }
+        if ta.count == tb.count, ta.dropLast() == tb.dropLast(), let la = ta.last, let lb = tb.last,
+           (la + "s" == lb || lb + "s" == la) {
+            return true
+        }
+        let setA = Set(ta), setB = Set(tb)
+        let overlap = Double(setA.intersection(setB).count) / Double(setA.union(setB).count)
+        return overlap >= 0.80
     }
 
     func seedDraftForTesting(_ draft:SpeculativeDraft) {
@@ -119,7 +172,7 @@ struct SpeculativeDraft: @unchecked Sendable {
     func consumeMatchingDraft(for request:String, appPID:pid_t? = nil, maxAge:TimeInterval = 8.0) -> SpeculativeDraft? {
         let key = Self.normalizeCommand(request)
         guard !key.isEmpty, let draft = completedDraft, draft.completed else { return nil }
-        guard draft.normalizedCommand == key,
+        guard Self.draftsEquivalent(draft.normalizedCommand, key),
               ProcessInfo.processInfo.systemUptime - draft.createdAt <= maxAge else { return nil }
         if let dp = draft.appPID, let pid = appPID, dp != pid { return nil }
         completedDraft = nil
@@ -132,7 +185,7 @@ struct SpeculativeDraft: @unchecked Sendable {
         }
         let key = Self.normalizeCommand(request)
         guard !key.isEmpty,
-              draftCommandNormalized == key,
+              Self.draftsEquivalent(draftCommandNormalized, key),
               draftStartedNetworkRequest,
               let inFlight = draftTask else {
             return nil
@@ -176,7 +229,8 @@ struct SpeculativeDraft: @unchecked Sendable {
             }
             if session.provider.backend == .codexCLI && shouldPrewarmWindow {
                 CodexAppServer.shared.prewarm(model:session.provider.effectiveModel, preferences:session.provider.customPreferences)
-            } else if session.provider.backend == .apple && shouldPrewarmWindow && LocalBrain.available {
+            }
+            if shouldPrewarmWindow && LocalBrain.available {
                 LocalBrain.prewarm()
             }
 

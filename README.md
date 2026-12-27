@@ -9,8 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gvbytes/BlueSki/releases/tag/V1.0.0">Download macOS (V1.0.0)</a> ·
-  <a href="https://github.com/gvbytes/BlueSki/releases/tag/windows-v1.1.0">Download Windows (v1.1.0)</a> ·
+  <a href="https://github.com/gvbytes/BlueSki/releases/latest">Download V1.1.0 (macOS & Windows)</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="windows/README.md">Windows guide</a> ·
   <a href="#inside-blueski">Screenshots</a> ·
@@ -100,16 +99,16 @@ Turn on **Private Session** (lock icon in the bar) whenever you do not want Blue
 - **Tap `Option + Space`** (`Alt + Space` on Windows): Expand or collapse the drawer
 - **Double-press `Esc`:** Emergency stop for any active run
 
-## Download
+## Download V1.1.0
 
-Prebuilt binaries are published separately for **macOS** and **Windows** on GitHub Releases so you can grab the right build for your OS:
+Prebuilt binaries for **macOS** and **Windows** (with separate `SHA256SUMS-Mac.txt` and `SHA256SUMS-Windows.txt` checksums) are published together on [GitHub Releases](https://github.com/gvbytes/BlueSki/releases/latest).
 
-| Platform | Release | Recommended Download | Alternative | Requirements |
-| :--- | :--- | :--- | :--- | :--- |
-| **macOS** | [`V1.0.0`](https://github.com/gvbytes/BlueSki/releases/tag/V1.0.0) | `Blueski-1.0.0-Mac.dmg` | `Blueski-1.0.0-Mac.zip` or Homebrew Cask | macOS 14+ (Apple Silicon) |
-| **Windows** | [`windows-v1.1.0`](https://github.com/gvbytes/BlueSki/releases/tag/windows-v1.1.0) | `Blueski-1.1.0-Windows.zip` *(app + `blueski-mcp.exe`)* | `Blueski-1.1.0-Windows-x64.exe` *(standalone app)* | Windows 10 (19041+) / 11 (64-bit x86-64) |
+| Platform | Recommended Download | Alternative | Requirements |
+| :--- | :--- | :--- | :--- |
+| **macOS** | `Blueski-1.1.0-Mac.dmg` | `Blueski-1.1.0-Mac.zip` or Homebrew Cask | macOS 14+ (Apple Silicon) |
+| **Windows** | `Blueski-1.1.0-Windows.zip` *(includes `blueski.exe` + `blueski-mcp.exe`)* | `Blueski-1.1.0-Windows-x64.exe` *(standalone app)* | Windows 10 (19041+) / 11 (64-bit x86-64) |
 
-### macOS (`V1.0.0`)
+### macOS
 
 #### Recommended: Install via Homebrew Cask
 
@@ -120,13 +119,13 @@ brew tap gvbytes/blueski https://github.com/gvbytes/BlueSki
 brew install --cask gvbytes/blueski/blueski
 ```
 
-This pulls `Blueski-1.0.0-Mac.dmg`, installs `Blueski.app` into `/Applications`, and clears `com.apple.quarantine` so macOS lets it launch without Gatekeeper complaints. (To uninstall later: `brew uninstall --cask blueski`.)
+This pulls `Blueski-1.1.0-Mac.dmg`, installs `Blueski.app` into `/Applications`, and clears `com.apple.quarantine` so macOS lets it launch without Gatekeeper complaints. (To uninstall later: `brew uninstall --cask blueski`.)
 
 #### Direct DMG / ZIP
 
-Prebuilt `.dmg` and `.zip` packages (with `SHA256SUMS.txt`) are attached to [macOS Release V1.0.0](https://github.com/gvbytes/BlueSki/releases/tag/V1.0.0).
+Download `Blueski-1.1.0-Mac.dmg` or `Blueski-1.1.0-Mac.zip` (verified by `SHA256SUMS-Mac.txt`) from [Releases](https://github.com/gvbytes/BlueSki/releases/latest).
 
-Because V1.0.0 is not notarized with a paid Apple Developer ID yet, browsers tag downloaded files with `com.apple.quarantine`. If you download the DMG manually, drag **Blueski.app** into `/Applications` and clear the flag once in Terminal:
+Because this build is not notarized with a paid Apple Developer ID yet, browsers tag downloaded files with `com.apple.quarantine`. If you download the DMG manually, drag **Blueski.app** into `/Applications` and clear the flag once in Terminal:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Blueski.app
@@ -134,14 +133,13 @@ xattr -dr com.apple.quarantine /Applications/Blueski.app
 
 Alternatively, open it once, go to **System Settings -> Privacy & Security**, and click **Open Anyway** (or build locally from source below).
 
-### Windows (`windows-v1.1.0`)
+### Windows
 
-Prebuilt 64-bit (`x86-64`) Windows binaries (verified by `SHA256SUMS-Windows.txt`) are attached to [Windows Release v1.1.0](https://github.com/gvbytes/BlueSki/releases/tag/windows-v1.1.0):
+Download **`Blueski-1.1.0-Windows.zip`** (recommended — contains `blueski.exe`, `blueski-mcp.exe`, `README.md`, and `LICENSE`) or **`Blueski-1.1.0-Windows-x64.exe`** (standalone app without MCP) from [Releases](https://github.com/gvbytes/BlueSki/releases/latest), verified by `SHA256SUMS-Windows.txt`.
 
-- **Recommended:** Download **`Blueski-1.1.0-Windows.zip`**, extract it to any folder, and run **`blueski.exe`** (includes `blueski-mcp.exe`, `README.md`, and `LICENSE`).
-- **Standalone:** Download **`Blueski-1.1.0-Windows-x64.exe`** if you only want the single app binary without MCP server support.
-- Both binaries link the MSVC runtime statically (no Visual C++ Redistributable required). Because they are not Authenticode-signed yet, Windows SmartScreen may prompt on first run (**More info -> Run anyway**).
-- Hold **Alt + Space** to talk, tap to open the drawer, and double-press **Esc** to stop. See the [Windows guide](windows/README.md) for details.
+- Extract the zip to any folder and launch **`blueski.exe`** (statically linked MSVC runtime — no Visual C++ Redistributable required).
+- Because the executable is not Authenticode-signed yet, Windows SmartScreen may show a warning on first run (**More info -> Run anyway**).
+- Hold **Alt + Space** to talk, tap to open the drawer, and press **Esc** twice to stop. See [windows/README.md](windows/README.md) for details.
 
 ## Build from source
 

@@ -211,6 +211,20 @@ final class RoutineStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    @discardableResult
+    func remove(named name: String) -> Bool {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        lock.lock(); defer { lock.unlock() }
+        let before = items.count
+        items.removeAll { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+        if items.count != before {
+            saveLocked()
+            return true
+        }
+        return false
+    }
+
     func clearAll() {
         lock.lock()
         items.removeAll()
@@ -218,7 +232,7 @@ final class RoutineStore: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Match a user request against saved routines (either `"run routine <name> [k=v ...]"` or exact `<name> [k=v ...]`).
+    /// Match a user request against saved routines/skills (`"run routine/skill <name> [k=v ...]"` or exact `<name> [k=v ...]`).
     /// Never persists runtime parameter values to disk. Fails cleanly if any placeholder is missing or resolves to an unknown command.
     func resolve(input: String, currentHost: @autoclosure () -> String? = nil) throws -> RoutineMatch? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -231,6 +245,12 @@ final class RoutineStore: @unchecked Sendable {
             explicitPrefix = true
         } else if low.hasPrefix("routine ") {
             stripped = String(trimmed.dropFirst("routine ".count)).trimmingCharacters(in: .whitespaces)
+            explicitPrefix = true
+        } else if low.hasPrefix("run skill ") {
+            stripped = String(trimmed.dropFirst("run skill ".count)).trimmingCharacters(in: .whitespaces)
+            explicitPrefix = true
+        } else if low.hasPrefix("skill ") {
+            stripped = String(trimmed.dropFirst("skill ".count)).trimmingCharacters(in: .whitespaces)
             explicitPrefix = true
         } else {
             stripped = trimmed

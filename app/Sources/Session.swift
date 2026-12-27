@@ -75,6 +75,10 @@ enum VerificationBadge: String, Equatable, Sendable {
     var actionStartTime:TimeInterval = 0
     var firstDispatchMs:Int?
     var conversationMemory = ConversationMemory()
+    var openMicWindow = OpenMicWindow()
+    var recentSkillSteps: [String] = []
+    var earlyPrefetchedApps: Set<String> = []
+    var lastASRUncertaintyNote: String? = nil
     struct PausedGoalSnapshot {
         let request:String
         let history:[String]
@@ -204,6 +208,32 @@ enum VerificationBadge: String, Equatable, Sendable {
             guard let self else {return}
             self.micLevel = AudioLevelNormalizer.smoothed(current:self.micLevel, target:level)
         }
+        voice.contextualStringsProvider = { [weak self] in
+            guard let self else {
+                return DynamicSpeechBias.buildContextualStrings(axLabels: [], windowTitle: nil, browserHost: nil)
+            }
+            let cached = self.freshCache(pid: self.target?.processIdentifier ?? 0, maxAge: 5.0)
+            let menuTitles: [String] = {
+                guard let app = self.target, self.trusted else { return [] }
+                return OSActionGraph.harvestMenuActions(pid: app.processIdentifier, bundleID: app.bundleIdentifier, unleashed: self.unleashed)
+                    .prefix(30).map(\.title)
+            }()
+            let labels = (cached?.controls ?? self.controls).map(\.label) + menuTitles
+            let ocr = (cached?.ocr ?? []).map(\.text)
+            let skills = RoutineStore.shared.allRoutines().map(\.name)
+            let running = NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular }
+                .compactMap(\.localizedName)
+            return DynamicSpeechBias.buildContextualStrings(
+                axLabels: labels,
+                windowTitle: self.target?.localizedName,
+                browserHost: self.activeHost.isEmpty ? nil : self.activeHost,
+                ocrTexts: ocr,
+                skillNames: skills,
+                runningApps: running,
+                installedApps: DynamicSpeechBias.discoverInstalledAppNames()
+            )
+        }
         if loadSavedProvider {
             SpeechHesitationGate.shared.registerOnsetHook {
                 LiveScreenFeed.shared.captureSpeechOnset()
@@ -251,6 +281,9 @@ enum VerificationBadge: String, Equatable, Sendable {
         setUnleashed(!unleashed)
     }
     @Published var liveAudioActive = false
+    @Published var inputPausedByHotkey = false
+    var activeFeedbackLedger: ActionFeedbackLedger?
+    var onActivateTakeoverTap: ((Bool) -> Void)?
     @Published var verificationState:VerificationBadge?
     @Published var heard = ""
     var voiceTask:Task<Void,Never>?
@@ -345,6 +378,11 @@ enum VerificationBadge: String, Equatable, Sendable {
             demoRestoreMode = nil
         }
         SpeculativeEngine.shared.cancel()
+        onActivateTakeoverTap?(false)
+        _ = HoldTracker.shared.releaseAll()
+        InputAuthorityGate.shared.revoke()
+        inputPausedByHotkey = false
+        activeFeedbackLedger = nil
         prewarmTask?.cancel(); prewarmTask = nil
         speechLoopTask?.cancel(); speechLoopTask = nil
         speechChunkDelta.reset()
@@ -358,12 +396,16 @@ enum VerificationBadge: String, Equatable, Sendable {
         lastLiveScrollAt = 0
         liveScrollStepCount = 0
         LiveScreenFeed.shared.stop()
+        LocalScreenWatcher.shared.cancel()
+        earlyPrefetchedApps.removeAll()
+        lastASRUncertaintyNote = nil
         OpenAIResponsesSocket.shared.close()
         stopNativeRealtimeVoice()
         HarnessRuntime.shared.cancelActive()
         GeminiLiveClient.shared.cancelActiveTurn()
         confirmPill.dismiss()
         companion.hide()
+        LiveExecutionHUD.shared.hide()
         declineAgent();settingsOpen = false;camera.close();pendingCameraImage = nil
         if speaking {speaker.stopSpeaking(at:.immediate);speaking = false}
         recentSite = RecentSite()
@@ -371,7 +413,7 @@ enum VerificationBadge: String, Equatable, Sendable {
         verificationState = nil
         lastCompletedVerifyToken = UUID()
         liveTurnGeneration = UUID()
-        goal = nil;conversation = [];conversationMemory.clear();clearPausedGoal();taskContext.clear();SpeechHesitationGate.shared.clear();generation = UUID(); run?.cancel(); run = nil; steps = []; pending = nil; approval = ""
+        goal = nil;conversation = [];conversationMemory.clear();clearPausedGoal();taskContext.clear();SpeechHesitationGate.shared.clear();LiveSteeringBus.shared.clear();SpatialAnchorLedger.shared.reset();generation = UUID(); run?.cancel(); run = nil; steps = []; pending = nil; approval = ""
         busy = false; ownLaunch = false; handsFree = false; pushToTalkActive = false; voice.manualEndOfSpeech = false; pauseVoice(); clear(); forget(); restorePanel(); status = message; focus = UUID()
         if wasActive {
             lastInterruptMs = Int(((ProcessInfo.processInfo.systemUptime - tCancel) * 1000).rounded())
@@ -412,6 +454,7 @@ enum VerificationBadge: String, Equatable, Sendable {
         OpenAIResponsesSocket.shared.close()
         confirmPill.dismiss()
         companion.hide()
+        LiveExecutionHUD.shared.hide()
         generation = UUID()
         run?.cancel(); run = nil
         steps = []; pending = nil; approval = ""
@@ -482,9 +525,93 @@ enum VerificationBadge: String, Equatable, Sendable {
         if autoRun {expanded = false; toastVisible = true}
         startPlanner()
     }
+
+    /// Mid-Flight Live Steering: handles speech or text arriving while BlueSki is actively executing.
+    /// Returns `true` if the active task stays running (so interrupt mic should stay armed), `false` if stopped/paused.
+    @discardableResult
+    func steerActiveGoal(_ rawText: String) -> Bool {
+        guard busy, goal != nil else { return false }
+        switch LiveSteeringClassifier.classify(rawText) {
+        case .abort:
+            stop("Stopped.")
+            return false
+        case .pause:
+            pauseTask()
+            return false
+        case .status:
+            let doneCount = goal?.actionsCompleted ?? goal?.history.count ?? 0
+            status = "Working · \(doneCount) actions completed."
+            return true
+        case .ignore:
+            return true
+        case .steer(let update):
+            LiveSteeringBus.shared.enqueue(generation: generation, kind: .steer, text: update)
+            _ = CodexAppServer.shared.steerActiveTurn(text: "LIVE USER STEERING: \(update)")
+            if var g = goal {
+                let note = "\n[Live steering]: \(update)"
+                g.taskContextBlock = String((g.taskContextBlock + note).suffix(1800))
+                goal = g
+            }
+            status = "Steered · \(String(update.prefix(64)))"
+            LiveExecutionHUD.shared.update(
+                phase: .thinking,
+                headline: "Steered: \(String(update.prefix(58)))",
+                detail: "Injected live without restarting",
+                step: (goal?.actionsCompleted ?? goal?.history.count ?? 0) + 1,
+                continuous: true
+            )
+            if !expanded { flashToast(duration: 2.0) }
+            return true
+        case .sideQuestion(let question):
+            LiveSteeringBus.shared.enqueue(generation: generation, kind: .sideQuestion, text: question)
+            _ = CodexAppServer.shared.steerActiveTurn(text: "LIVE SIDE QUESTION (answer briefly without stopping task): \(question)")
+            status = "Side question queued · \(String(question.prefix(58)))"
+            return true
+        }
+    }
+    /// F8 / Ctrl+Opt+F8: Pause keyboard & mouse control while keeping screen observation + voice running.
+    func pauseInputOnly() {
+        InputAuthorityGate.shared.pauseInput()
+        _ = HoldTracker.shared.releaseAll()
+        inputPausedByHotkey = true
+        status = "Input paused (F8) · Watching & listening — press F9 to resume."
+        LiveExecutionHUD.shared.update(phase: .paused, headline: "Input paused (F8) · Press F9 to resume", continuous: true)
+        if !expanded { flashToast(duration: 2.2) }
+    }
+
+    /// F9: Resume keyboard & mouse control on a fresh fenced frame.
+    func resumeInputOnly() {
+        InputAuthorityGate.shared.resumeInput()
+        inputPausedByHotkey = false
+        activeFeedbackLedger?.noteUserTakeoverEnded()
+        if hasPausedGoal && !busy {
+            resumePausedGoal()
+        } else {
+            status = "Input resumed (F9)."
+            if !expanded { flashToast(duration: 1.6) }
+        }
+    }
+
+    /// Physical human input detected by the <1 ms marker tap during autonomous execution.
+    func handleLiveTakeoverStart() {
+        guard busy || goal != nil else { return }
+        status = "Paused · You took control (auto-resumes after 1s quiet or F9)."
+        LiveExecutionHUD.shared.update(phase: .paused, headline: "You took control · auto-resumes after 1s quiet", continuous: true)
+        if !expanded { flashToast(duration: 2.0) }
+    }
+
+    /// Physical human activity settled for >= 1.0 s with zero held keys/buttons.
+    func handleLiveTakeoverHandoff() {
+        activeFeedbackLedger?.noteUserTakeoverEnded()
+        if busy && !inputPausedByHotkey {
+            status = "Control handed back · using fresh frame."
+        }
+    }
+
     func emergencyStop() {
+        InputAuthorityGate.shared.revoke()
         Events.releaseAllModifiers()
-        stop("Emergency stop · Esc ×2")
+        stop("Emergency stop · F10 / Esc ×2")
     }
     func elapsedTag() -> String {
         guard actionStartTime > 0 else {return ""}
@@ -521,14 +648,14 @@ enum VerificationBadge: String, Equatable, Sendable {
                 if Self.continuousFastLoop {
                     LiveScreenFeed.shared.setPrivacyPaused(false)
                     if !LiveScreenFeed.shared.isStreaming {
-                        await LiveScreenFeed.shared.start(pid:pid, bundleID:app.bundleIdentifier, maxEdge:1560, fps:12)
+                        await LiveScreenFeed.shared.start(pid:pid, bundleID:app.bundleIdentifier, maxEdge:ContinuousLoopConfig.liveFrameMaxEdge, fps:ContinuousLoopConfig.liveFrameFPS)
                     }
                     if let wid = winID, let fed = LiveScreenFeed.shared.latestFrame(for:pid, windowID:wid, allowSame:true) {
                         foundImage = fed.image
                     }
                 }
                 if foundImage == nil {
-                    foundImage = try? await WindowReader.capture(pid, maxEdge:800)
+                    foundImage = try? await WindowReader.capture(pid, maxEdge:1280)
                 }
                 if let img = foundImage {
                     foundOCR = await Task.detached(priority:.utility) {WindowReader.recognizeWithCoords(img)}.value
@@ -584,6 +711,11 @@ enum VerificationBadge: String, Equatable, Sendable {
         return recentSite.activeHost(pid:app.processIdentifier, now:now)
     }
     func submit(_ value:String) {
+        if busy && goal != nil && pending == nil && channel == nil && !settingsOpen {
+            text = ""
+            _ = steerActiveGoal(value)
+            return
+        }
         if handsFree {pauseVoice()}
         defer {resumeVoice()}
         guard !busy && pending == nil && channel == nil && !settingsOpen else {return}
@@ -650,16 +782,160 @@ enum VerificationBadge: String, Equatable, Sendable {
                 return
             }
         }
+        if LocalScreenWatcher.isCancelCommand(value) {
+            LocalScreenWatcher.shared.cancel()
+            status = "Screen watcher stopped."
+            if !expanded { flashToast(duration:2.0) }
+            return
+        }
+        if let spotCmd = SpotlightDriver.parseVoiceCommand(value) {
+            guard executionMode.allowsChanges, trusted else {
+                status = "Allow Accessibility to control macOS Spotlight."
+                expanded = true
+                return
+            }
+            let token = generation
+            help = false; text = ""
+            if autoRun || unleashed { expanded = false }
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token else { return }
+                self.ownLaunch = true
+                let ok = await SpotlightDriver.run(scope: spotCmd.scope, query: spotCmd.query, autoSubmit: spotCmd.autoSubmit)
+                if ok && spotCmd.autoSubmit {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                self.ownLaunch = false
+                self.refresh()
+                self.windowCache = nil
+                if ok {
+                    let label = spotCmd.query.isEmpty ? "Spotlight (\(spotCmd.scope.rawValue))" : "Spotlight · \(spotCmd.query)"
+                    self.status = label + self.elapsedTag()
+                    if self.quietActions {
+                        self.toastTask?.cancel()
+                        self.toastVisible = false
+                    } else if !self.expanded {
+                        self.flashToast(duration: 1.5)
+                    }
+                    VoiceCues.shared.play(.done)
+                } else {
+                    self.status = "Spotlight didn't open — check ⌘ Space shortcut in System Settings."
+                    if !self.expanded { self.flashToast(duration: 2.8) }
+                }
+            }
+            return
+        }
+        if let watchSpec = LocalScreenWatcher.parseCommand(value) {
+            guard let app = target else {
+                status = "Focus a window first to watch it."
+                return
+            }
+            let pid = app.processIdentifier
+            let bid = app.bundleIdentifier
+            let appName = app.localizedName ?? name
+            LocalScreenWatcher.shared.start(
+                watchSpec,
+                targetPID: pid,
+                targetBundleID: bid,
+                targetAppName: appName,
+                onStatus: { [weak self] msg in
+                    self?.status = msg
+                    if let self, !self.expanded { self.flashToast(duration:3.0) }
+                },
+                onTriggered: { [weak self] triggered in
+                    guard let self else { return }
+                    VoiceCues.shared.play(.done)
+                    self.status = "Watcher triggered: \(triggered.label)"
+                    if !self.expanded { self.flashToast(duration:4.5) }
+                    if let followUp = triggered.followUpCommand, !followUp.isEmpty {
+                        self.submit(followUp)
+                    }
+                }
+            )
+            return
+        }
+        if let skillIntent = VoiceSkillParser.parse(value) {
+            switch skillIntent {
+            case .list:
+                let saved = RoutineStore.shared.allRoutines()
+                if saved.isEmpty {
+                    status = "No saved skills yet. Say “When I say good morning, open Mail then open Calendar”."
+                } else {
+                    let names = saved.map(\.name).joined(separator: ", ")
+                    outputTitle = "SAVED SKILLS (\(saved.count))"
+                    output = saved.map { "• \($0.name): \($0.steps.joined(separator: " → "))" }.joined(separator: "\n")
+                    status = "Skills (\(saved.count)): \(names)"
+                }
+                if !expanded { flashToast(duration:3.5) }
+                return
+            case .delete(let skillName):
+                if RoutineStore.shared.remove(named: skillName) {
+                    status = "Deleted skill “\(skillName)”."
+                } else {
+                    status = "Couldn't find a skill named “\(skillName)”."
+                }
+                if !expanded { flashToast(duration:2.5) }
+                return
+            case .define(let skillName, let rawSteps):
+                do {
+                    let saved = try RoutineStore.shared.save(name: skillName, steps: rawSteps)
+                    status = "Saved skill “\(saved.name)” (\(saved.steps.count) steps · $0 local)."
+                    if !expanded { flashToast(duration:3.5) }
+                } catch {
+                    status = error.localizedDescription
+                    if !expanded { flashToast(duration:3.5) }
+                }
+                return
+            case .saveRecent(let skillName):
+                let candidateSteps = Array(recentSkillSteps.suffix(6))
+                guard !candidateSteps.isEmpty else {
+                    status = "No recent commands to save as a skill yet."
+                    if !expanded { flashToast(duration:2.5) }
+                    return
+                }
+                do {
+                    let saved = try RoutineStore.shared.save(name: skillName, steps: candidateSteps)
+                    status = "Saved \(saved.steps.count) recent steps as skill “\(saved.name)”."
+                    if !expanded { flashToast(duration:3.5) }
+                } catch {
+                    status = error.localizedDescription
+                    if !expanded { flashToast(duration:3.5) }
+                }
+                return
+            }
+        }
         pointer = consumeEffectivePointer()
         actionStartTime = ProcessInfo.processInfo.systemUptime
         submitPulseID = UUID()
         lastSubmitted = value
+        openMicWindow.recordUse()
+        earlyPrefetchedApps.removeAll()
+        if !privateSession, !ReflexEngine.containsSensitiveText(value) {
+            let trimmedForSkill = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedForSkill.isEmpty {
+                let quickCheck = Command.plan(trimmedForSkill, strictInstant: false)
+                if !quickCheck.isEmpty && !quickCheck.contains(where: { if case .unknown = $0 { return true } else { return false } }) {
+                    recentSkillSteps.append(trimmedForSkill)
+                    if recentSkillSteps.count > 6 {
+                        recentSkillSteps.removeFirst(recentSkillSteps.count - 6)
+                    }
+                }
+            }
+        }
+        if let undoSteps = TimeTravelUndoManager.parseCountedUndo(value) {
+            actionStartTime = ProcessInfo.processInfo.systemUptime
+            help = false; text = ""; output = ""; outputTitle = ""
+            Task { @MainActor [weak self] in
+                _ = await self?.performTimeTravelUndo(steps: undoSteps)
+            }
+            return
+        }
         ActionJournal.shared.beginTask(command:value, priorBundleID:target?.bundleIdentifier, priorAppName:name)
+        TimeTravelUndoManager.shared.beginTask(priorBundleID:target?.bundleIdentifier, priorAppName:name)
         // Check explicit user-authored Saved Routines BEFORE any LLM call (runtime params are never persisted or sent to providers).
         do {
             if let routineMatch = try RoutineStore.shared.resolve(input:value, currentHost:self.liveBrowserHost()) {
                 let needsAX = routineMatch.commands.contains { step in
-                    switch step {case .siteSearch,.show,.point,.press,.key,.tileWindow,.copyLink,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.dragXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
+                    switch step {case .siteSearch,.show,.point,.press,.key,.tileWindow,.copyLink,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.dragXY,.pathXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
                 }
                 if needsAX && !trusted && executionMode.allowsChanges {
                     status = "Desktop access is off. Enable Blueski to run routine “\(routineMatch.routine.name)”."
@@ -738,6 +1014,63 @@ enum VerificationBadge: String, Equatable, Sendable {
                     return
                 }
             }
+            // Check Compiled Parameterized Skills (<1 ms slot-bound match -> ~40 ms/step OS-speed replay, $0 tokens!)
+            if !privateSession, !VisualIntent.copyPrompt(value), executionMode.allowsChanges,
+               let skillMatch = ParameterizedSkillCompiler.shared.match(intent: value, app: name, host: currentHost ?? "") {
+                help = false; text = ""; output = ""; outputTitle = ""
+                if autoRun { expanded = false; toastVisible = true }
+                runCompiledSkill(skillMatch, originalRequest: value)
+                return
+            }
+            // Live OS Semantic Action Graph (<15 ms, $0, zero hardcoding): resolves natural commands
+            // like "Create a new tab", "duplicate tab", "export as PDF", "open developer tools" directly
+            // against the active app's native AXMenuBar using Apple NLEmbedding before waking any LLM.
+            if executionMode.allowsChanges, trusted, let app = target, app.isActive,
+               OSActionGraph.isSingleActionCandidate(value) {
+                let menuActions = OSActionGraph.harvestMenuActions(
+                    pid: app.processIdentifier,
+                    bundleID: app.bundleIdentifier,
+                    unleashed: unleashed
+                )
+                if let hit = OSActionGraph.match(request: value, in: menuActions) {
+                    if hit.action.requiresConfirmation && !unleashed {
+                        _ = prepare("Sensitive menu action · Run “\(hit.action.breadcrumb)” in \(name)?", sensitive: true) { [weak self] in
+                            guard OSActionGraph.performMenuAction(hit.action) else {
+                                throw ModelFailure(description: "Couldn't trigger “\(hit.action.title)”.")
+                            }
+                            self?.windowCache = nil
+                            return "\(hit.action.title)."
+                        }
+                        return
+                    }
+                    if autoRun || unleashed {
+                        if OSActionGraph.performMenuAction(hit.action) {
+                            help = false; text = ""; output = ""; outputTitle = ""
+                            windowCache = nil
+                            lastASRUncertaintyNote = nil
+                            status = "\(hit.action.title)\(elapsedTag())"
+                            if quietActions {
+                                expanded = false
+                                toastTask?.cancel()
+                                toastVisible = false
+                            } else if !expanded {
+                                flashToast(duration: 1.4)
+                            }
+                            VoiceCues.shared.play(.done)
+                            return
+                        }
+                    } else {
+                        _ = prepare("Run “\(hit.action.breadcrumb)” in \(name)?") { [weak self] in
+                            guard OSActionGraph.performMenuAction(hit.action) else {
+                                throw ModelFailure(description: "Couldn't trigger “\(hit.action.title)”.")
+                            }
+                            self?.windowCache = nil
+                            return "\(hit.action.title)."
+                        }
+                        return
+                    }
+                }
+            }
             if VoiceTurn.isGenerativeWrite(value) && autoRun && trusted && (provider.ready || LocalBrain.available) && canStreamWriteIntoActiveField() {
                 expanded = false; toastVisible = true
                 beginLiveCompose(value)
@@ -748,6 +1081,21 @@ enum VerificationBadge: String, Equatable, Sendable {
                 if autoRun && !Planner.isPureQuestion(question) {expanded = false; toastVisible = true}
                 let lead = autoRun && executionMode == .drive && decide == nil && !utterance.hasPrefix("ask ")
                     ? Command.navigationLead(question,installed:{appURL($0) != nil},currentHost:currentHost) : nil
+                let cached = target.flatMap { freshCache(pid: $0.processIdentifier, maxAge: 3.0) }
+                let hasControlsNow = !(cached?.controls ?? controls).isEmpty
+                let hasOCRNow = !(cached?.ocr ?? []).isEmpty
+                if lead == nil, autoRun, executionMode == .drive, decide == nil, trusted,
+                   ModelRouter.shouldTryFastHand(
+                       request: question,
+                       hasControls: hasControlsNow,
+                       hasOCR: hasOCRNow,
+                       asrUncertain: lastASRUncertaintyNote != nil,
+                       localBrainAvailable: LocalBrain.available,
+                       provider: provider
+                   ) {
+                    beginFastHandOrGoal(question, asrNote: lastASRUncertaintyNote)
+                    return
+                }
                 beginGoal(question,launch:lead);return
             }
         }
@@ -1119,6 +1467,11 @@ enum VerificationBadge: String, Equatable, Sendable {
                       let bounds = frameOf(win) {
                 marks.drawLine(x1:p1.x, y1:p1.y, x2:p2.x, y2:p2.y, text:"Dry-run drag", in:bounds)
                 companion.fly(to:p2.screenPoint(in:bounds), mood:.hovering, label:"Dry-run drag", autoHideAfter:3.0)
+            } else if case .pathXY(let pts, _) = command, let first = pts.first, let last = pts.last, let app = target,
+                      let win:AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), "AXFocusedWindow"),
+                      let bounds = frameOf(win) {
+                marks.drawLine(x1:first.x, y1:first.y, x2:last.x, y2:last.y, text:"Dry-run path (\(pts.count) pts)", in:bounds)
+                companion.fly(to:last.screenPoint(in:bounds), mood:.hovering, label:"Dry-run path", autoHideAfter:3.0)
             }
             return true
         }
@@ -1275,6 +1628,11 @@ enum VerificationBadge: String, Equatable, Sendable {
                 self.goal?.visualHost = host.lowercased()
                 self.recentSite.record(visit.url,pid:app.processIdentifier,now:ProcessInfo.processInfo.systemUptime)
                 ActionJournal.shared.record(.openedURL(url:visit.url.absoluteString))
+                TimeTravelUndoManager.shared.record(
+                    actionSignature: "visit \(host)",
+                    appBundleID: app.bundleIdentifier,
+                    kind: .openedURL(url: visit.url.absoluteString, bundleID: app.bundleIdentifier)
+                )
                 if self.goal == nil && !self.privateSession {
                     self.conversation.append("Opened \(visit.url.absoluteString) in \(self.name)")
                     self.conversation = Array(self.conversation.suffix(3))
@@ -1315,22 +1673,35 @@ enum VerificationBadge: String, Equatable, Sendable {
                 return false
             }
         }
-        if case let .open(n) = command, let url = appURL(n) {
-            clear(); ownLaunch = true; defer {ownLaunch = false}
-            do {
-                let app = try await NSWorkspace.shared.openApplication(at:url,configuration:.init())
-                for _ in 0..<20 where !app.isActive {try await Task.sleep(nanoseconds:100_000_000)}
-                guard !Task.isCancelled else {return false}
-                guard app.isActive else {status = "Opened the app but it did not come forward.";return false}
-                target = app
-                windowCache = nil
-                if !BrowserContext.isBrowser(bundleID:app.bundleIdentifier, name:name) {activeHost = ""}
-                if goal == nil && !privateSession {
-                    conversation.append("Opened "+name)
-                    conversation = Array(conversation.suffix(3))
+        if case let .open(n) = command {
+            if let url = appURL(n) {
+                clear(); ownLaunch = true; defer {ownLaunch = false}
+                do {
+                    let app = try await NSWorkspace.shared.openApplication(at:url,configuration:.init())
+                    for _ in 0..<20 where !app.isActive {try await Task.sleep(nanoseconds:100_000_000)}
+                    guard !Task.isCancelled else {return false}
+                    guard app.isActive else {status = "Opened the app but it did not come forward.";return false}
+                    target = app
+                    windowCache = nil
+                    if !BrowserContext.isBrowser(bundleID:app.bundleIdentifier, name:name) {activeHost = ""}
+                    if goal == nil && !privateSession {
+                        conversation.append("Opened "+name)
+                        conversation = Array(conversation.suffix(3))
+                    }
+                    status = "Opened "+name+"." + elapsedTag();return true
+                } catch {if !Task.isCancelled {status = error.localizedDescription};return false}
+            } else if trusted && (autoExecute || unleashed) {
+                // Native macOS Spotlight fallback for apps/settings/nicknames not matched by filename.
+                clear(); ownLaunch = true; defer {ownLaunch = false}
+                let ok = await SpotlightDriver.run(scope: .applications, query: n, autoSubmit: true)
+                if ok {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    refresh()
+                    windowCache = nil
+                    status = "Opened \(n) via Spotlight." + elapsedTag()
+                    return true
                 }
-                status = "Opened "+name+"." + elapsedTag();return true
-            } catch {if !Task.isCancelled {status = error.localizedDescription};return false}
+            }
         }
         trusted = AXIsProcessTrusted()
         guard trusted else {status = "Allow Accessibility to control other apps.";return false}
@@ -1603,9 +1974,13 @@ enum VerificationBadge: String, Equatable, Sendable {
             if case .deny(let reason) = p1Policy {status = reason; return false}
             if case .deny(let reason) = p2Policy {status = reason; return false}
             let modTag = mods.isEmpty ? "" : " (\(mods.joined(separator:"+")))"
+            let winID = WindowReader.firstWindow(app.processIdentifier)
+            let curURL = activeHost
             let action:() async throws -> String = { [weak self] in
                 _ = try await targetInput.dragNormalized(from:fromPt, to:toPt, modifiers:mods)
+                SpatialAnchorLedger.shared.recordDrag(from:fromPt, to:toPt, windowID:winID, url:curURL)
                 await MainActor.run {
+                    self?.pointer = p2
                     self?.companion.fly(to:p2, mood:.done, label:"Dragged\(modTag)", autoHideAfter:1.2)
                     self?.marks.flash(at:p2)
                 }
@@ -1622,6 +1997,39 @@ enum VerificationBadge: String, Equatable, Sendable {
             if autoExecute || unleashed {return await executeNow(needsHide:panelContains?(p1) ?? false, action)}
             marks.drawLine(x1:fromPt.x, y1:fromPt.y, x2:toPt.x, y2:toPt.y, text:"Drag\(modTag)", in:bounds)
             return prepare("Drag\(modTag) from (\(fromPt.formatted)) to (\(toPt.formatted)) in \(name)?", targetPoint:p1, normPoint:fromPt, sensitive:false, action:action)
+        case let .pathXY(pts, mods):
+            clear()
+            guard pts.count >= 2, let firstNP = pts.first, let lastNP = pts.last,
+                  let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
+            let screenPts = pts.map { $0.screenPoint(in: bounds) }
+            for sp in screenPts {
+                guard bounds.contains(sp) else {status = InputFailure.outside.localizedDescription; return false}
+            }
+            let p1 = screenPts[0], pLast = screenPts[screenPts.count - 1]
+            let p1Policy = inspectPointSafety(at:p1, normPt:firstNP, pid:app.processIdentifier)
+            let p2Policy = inspectPointSafety(at:pLast, normPt:lastNP, pid:app.processIdentifier)
+            if case .deny(let reason) = p1Policy {status = reason; return false}
+            if case .deny(let reason) = p2Policy {status = reason; return false}
+            let modTag = mods.isEmpty ? "" : " (\(mods.joined(separator:"+")))"
+            let winID = WindowReader.firstWindow(app.processIdentifier)
+            let curURL = activeHost
+            let action:() async throws -> String = { [weak self] in
+                _ = try await targetInput.dragPathNormalized(points:pts, modifiers:mods)
+                SpatialAnchorLedger.shared.recordPath(points:pts, windowID:winID, url:curURL)
+                await MainActor.run {
+                    self?.pointer = pLast
+                    self?.companion.fly(to:pLast, mood:.done, label:"Drew path\(modTag)", autoHideAfter:1.2)
+                    self?.marks.flash(at:pLast)
+                }
+                return "Drew \(pts.count)-point path\(modTag) (\(firstNP.formatted) → \(lastNP.formatted)) in \(self?.name ?? "app")."
+            }
+            if !unleashed, case .confirm(let reason) = p1Policy {
+                marks.drawLine(x1:firstNP.x, y1:firstNP.y, x2:lastNP.x, y2:lastNP.y, text:"Path\(modTag)", in:bounds)
+                return prepare("\(reason) · Draw \(pts.count)-point path\(modTag) in \(name)?", targetPoint:p1, normPoint:firstNP, sensitive:true, action:action)
+            }
+            if autoExecute || unleashed {return await executeNow(needsHide:panelContains?(p1) ?? false, action)}
+            marks.drawLine(x1:firstNP.x, y1:firstNP.y, x2:lastNP.x, y2:lastNP.y, text:"Path\(modTag)", in:bounds)
+            return prepare("Draw \(pts.count)-point path\(modTag) in \(name)?", targetPoint:p1, normPoint:firstNP, sensitive:false, action:action)
         case .key(let key):
             clear()
             let focusedLbl = targetInput.field.flatMap {labelOf($0)}
@@ -1630,6 +2038,13 @@ enum VerificationBadge: String, Equatable, Sendable {
             if case .deny(let reason) = policy {status = reason; return false}
             let action:() async throws -> String = {
                 try targetInput.shortcut(key)
+                if key.name == "cmd+w" {
+                    TimeTravelUndoManager.shared.record(
+                        actionSignature: "key cmd+w",
+                        appBundleID: app.bundleIdentifier,
+                        kind: .closedTab(bundleID: app.bundleIdentifier)
+                    )
+                }
                 if key.isPlainArrow {
                     self.lastScroll = nil
                     return "Sent "+key.name.capitalized+" Arrow."
@@ -1657,6 +2072,11 @@ enum VerificationBadge: String, Equatable, Sendable {
                     msg = try await targetInput.type(value, allowWebArea:allowWebAreaTyping, useShiftReturn:shiftReturn)
                 }
                 ActionJournal.shared.record(.typedText(charCount:value.count, bundleID:app.bundleIdentifier))
+                TimeTravelUndoManager.shared.record(
+                    actionSignature: "type \(String(value.prefix(32)))",
+                    appBundleID: app.bundleIdentifier,
+                    kind: .typedText(charCount: value.count, bundleID: app.bundleIdentifier)
+                )
                 return msg
             }
             if case .confirm(let reason) = policy {
@@ -1861,7 +2281,176 @@ enum VerificationBadge: String, Equatable, Sendable {
         }
     }
 
+    /// Execute a slot-bound `CompiledSkill` locally at OS speed (~40 ms/step, $0 tokens).
+    /// Self-heals cleanly: if any semantic target fails to ground, demotes the skill and hands off to the AI brain.
+    func runCompiledSkill(_ match: SkillMatch, originalRequest: String) {
+        let token = generation
+        busy = true
+        status = "Running compiled skill (\(match.instantiatedSteps.count) steps · $0)…"
+        run = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var completedCount = 0
+            for (idx, step) in match.instantiatedSteps.enumerated() {
+                guard token == self.generation, !Task.isCancelled else { return }
+                let ok: Bool
+                switch step.kind {
+                case .open:
+                    self.ownLaunch = true
+                    if let url = appURL(step.target) {
+                        let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+                        _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+                        try? await Task.sleep(nanoseconds: 180_000_000)
+                        self.refresh()
+                        ok = true
+                    } else {
+                        ok = await SpotlightDriver.run(scope: .applications, query: step.target, autoSubmit: true)
+                        try? await Task.sleep(nanoseconds: 220_000_000)
+                        self.refresh()
+                    }
+                    self.ownLaunch = false
+
+                case .visit:
+                    if let url = Visit.validateHTTPS(step.target), !SafetyGuard.isRiskyURL(url) {
+                        ok = await self.perform(.visit(Visit(browser: nil, url: url)), autoExecute: true)
+                    } else {
+                        ok = false
+                    }
+
+                case .spotlight:
+                    let scope = SpotlightScope(rawValue: step.target) ?? .all
+                    ok = await SpotlightDriver.run(scope: scope, query: step.value, autoSubmit: !step.value.isEmpty)
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    self.refresh()
+
+                case .awaitSettle:
+                    let ms = Int(step.target) ?? 900
+                    if let app = self.target {
+                        await SemanticGrounder.awaitWindowSettle(
+                            pid: app.processIdentifier,
+                            bundleID: app.bundleIdentifier,
+                            afterSequence: LiveScreenFeed.shared.latestSequence,
+                            maxWaitMs: min(2000, max(200, ms))
+                        )
+                    }
+                    ok = true
+
+                case .menu:
+                    if let app = self.target, self.trusted {
+                        let menus = OSActionGraph.harvestMenuActions(pid: app.processIdentifier, bundleID: app.bundleIdentifier, unleashed: self.unleashed)
+                        if let hit = OSActionGraph.match(request: step.target, in: menus), (!hit.action.requiresConfirmation || self.unleashed) {
+                            ok = OSActionGraph.performMenuAction(hit.action)
+                        } else {
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+
+                case .clickLabel:
+                    if let app = self.target, self.trusted {
+                        let root = AXUIElementCreateApplication(app.processIdentifier)
+                        AXUIElementSetMessagingTimeout(root, 0.14)
+                        let win = attr(root, "AXFocusedWindow") as AXUIElement?
+                        let ctrls = win.map { scan($0) } ?? []
+                        let menus = OSActionGraph.harvestMenuActions(pid: app.processIdentifier, bundleID: app.bundleIdentifier, unleashed: self.unleashed)
+                        var resolved = SemanticGrounder.resolve(query: step.target, controls: ctrls, ocr: [], menuActions: menus, unleashed: self.unleashed)
+                        if resolved == nil, self.visionEnabled, self.canShareWindow(app), CGPreflightScreenCaptureAccess(),
+                           let img = try? await WindowReader.capture(app.processIdentifier, maxEdge: 960) {
+                            let ocr = WindowReader.recognizeWithCoords(img, detailed: false)
+                            resolved = SemanticGrounder.resolve(query: step.target, controls: ctrls, ocr: ocr, menuActions: menus, unleashed: self.unleashed)
+                        }
+                        switch resolved {
+                        case .menu(let m, _):
+                            ok = (!m.requiresConfirmation || self.unleashed) && OSActionGraph.performMenuAction(m)
+                        case .control(let c, _):
+                            if let np = NormalizedPoint(x: c.normX, y: c.normY) {
+                                ok = await self.perform(.clickXY(np), autoExecute: true)
+                            } else { ok = false }
+                        case .ocr(_, let np, _):
+                            ok = await self.perform(.clickXY(np), autoExecute: true)
+                        case nil:
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+
+                case .typeInto:
+                    if let app = self.target, self.trusted {
+                        let root = AXUIElementCreateApplication(app.processIdentifier)
+                        AXUIElementSetMessagingTimeout(root, 0.14)
+                        let win = attr(root, "AXFocusedWindow") as AXUIElement?
+                        let ctrls = win.map { scan($0) } ?? []
+                        let resolved = SemanticGrounder.resolve(query: step.target, controls: ctrls, ocr: [], menuActions: [], preferEditable: true, unleashed: self.unleashed)
+                        let pt: NormalizedPoint? = {
+                            switch resolved {
+                            case .control(let c, _): return NormalizedPoint(x: c.normX, y: c.normY)
+                            case .ocr(_, let np, _): return np
+                            default: return nil
+                            }
+                        }()
+                        if let pt, await self.perform(.clickXY(pt), autoExecute: true) {
+                            try? await Task.sleep(nanoseconds: 55_000_000)
+                            ok = await self.perform(.type(step.value), autoExecute: true, allowWebAreaTyping: true)
+                        } else {
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+
+                case .type:
+                    ok = await self.perform(.type(step.target), autoExecute: true, allowWebAreaTyping: true)
+
+                case .key:
+                    if let sc = Shortcut.parse(step.target) {
+                        ok = await self.perform(.key(sc), autoExecute: true)
+                    } else {
+                        ok = false
+                    }
+
+                case .scroll:
+                    ok = await self.perform(.scroll(step.target.lowercased().hasPrefix("up") ? -1 : 1), autoExecute: true)
+                }
+
+                if !ok {
+                    ParameterizedSkillCompiler.shared.recordFailure(id: match.skill.id)
+                    self.busy = false
+                    if completedCount == 0 {
+                        // Nothing mutated yet — seamlessly hand off to the AI brain with zero wasted state!
+                        self.beginGoal(originalRequest)
+                    } else {
+                        self.status = "Compiled skill stopped at step \(idx + 1) — handing off…"
+                        self.beginGoal(originalRequest)
+                    }
+                    return
+                }
+                completedCount += 1
+                if idx + 1 < match.instantiatedSteps.count {
+                    try? await Task.sleep(nanoseconds: 45_000_000)
+                }
+            }
+            guard token == self.generation, !Task.isCancelled else { return }
+            self.windowCache = nil
+            self.busy = false
+            self.status = "Skill replayed (\(completedCount) steps · $0)\(self.elapsedTag())"
+            if self.quietActions {
+                self.expanded = false
+                self.toastTask?.cancel()
+                self.toastVisible = false
+                VoiceCues.shared.play(.done)
+            } else if !self.expanded {
+                self.flashToast(duration: 1.6)
+            }
+            self.resumeVoice()
+        }
+    }
+
     private func performRewind() async -> Bool {
+        if await performTimeTravelUndo(steps: nil) {
+            _ = ActionJournal.shared.takeLastCompletedEntries()
+            return true
+        }
         clear()
         let entries = ActionJournal.shared.takeLastCompletedEntries()
         guard !entries.isEmpty else {
@@ -1914,6 +2503,84 @@ enum VerificationBadge: String, Equatable, Sendable {
         windowCache = nil
         status = (hadMutatingError ? "Partially rewound \(summary)." : "Rewound \(summary).") + elapsedTag()
         return !hadMutatingError
+    }
+
+    /// Time-Travel Multi-Step Undo: rolls back `steps` reversible checkpoints (or the entire latest task when `steps == nil`),
+    /// restoring files/clipboard/tabs/edits and teaching Negative Memory not to repeat rolled-back actions.
+    @discardableResult
+    func performTimeTravelUndo(steps: Int?) async -> Bool {
+        clear()
+        let plan = TimeTravelUndoManager.shared.takeRewindPlan(steps: steps)
+        guard !plan.instructions.isEmpty else {
+            if let steps {
+                status = "Nothing recent to undo (\(steps) step\(steps == 1 ? "" : "s"))."
+                if !expanded { flashToast(duration: 2.0) }
+            }
+            return false
+        }
+        var hadError = false
+        func sendKey(_ chordStr: String, toBundleID bid: String?) async {
+            if let bid, let targetApp = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first, !targetApp.isActive {
+                _ = targetApp.activate()
+                try? await Task.sleep(for: .milliseconds(70))
+            }
+            guard AXIsProcessTrusted(),
+                  let app = (bid.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first }) ?? target ?? NSWorkspace.shared.frontmostApplication,
+                  app.bundleIdentifier != Bundle.main.bundleIdentifier,
+                  let win: AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), "AXFocusedWindow"),
+                  let sc = Shortcut.parse(chordStr) else {
+                hadError = true
+                return
+            }
+            let ti = InputTarget(pid: app.processIdentifier, window: win, background: executionMode == .background)
+            do {
+                try ti.shortcut(sc)
+                try? await Task.sleep(for: .milliseconds(65))
+            } catch {
+                hadError = true
+            }
+        }
+
+        for inst in plan.instructions {
+            switch inst {
+            case .sendUndo(let bid):
+                await sendKey("cmd+z", toBundleID: bid)
+            case .closeTab(let bid, _):
+                await sendKey("cmd+w", toBundleID: bid)
+            case .reopenTab(let bid):
+                await sendKey("cmd+shift+t", toBundleID: bid)
+            case .restoreClipboard(let prev):
+                NSPasteboard.general.clearContents()
+                if let prev { NSPasteboard.general.setString(prev, forType: .string) }
+            case .restoreFile(let path, let data):
+                do {
+                    try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                } catch {
+                    hadError = true
+                }
+            case .trashFile(let path):
+                let url = URL(fileURLWithPath: path)
+                if FileManager.default.fileExists(atPath: path) {
+                    do {
+                        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    } catch {
+                        hadError = true
+                    }
+                }
+            case .activateApp(let bid):
+                if bid != Bundle.main.bundleIdentifier,
+                   let prior = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first,
+                   !prior.isActive {
+                    _ = prior.activate()
+                }
+            }
+        }
+        windowCache = nil
+        let msg = (hadError ? "Partially rolled back \(plan.summary)." : "Rolled back \(plan.summary).") + elapsedTag()
+        status = msg
+        LiveExecutionHUD.shared.update(phase: .done, headline: msg, autoHideAfter: 2.0)
+        if !expanded { flashToast(duration: 2.2) }
+        return !hadError
     }
 }
 

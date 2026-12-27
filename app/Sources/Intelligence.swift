@@ -102,7 +102,7 @@ struct ScreenText: Equatable {
     }
 
     /// Strips stray leading OCR icon-glyph artifacts (e.g. "ii Settings", "ll Close", "1 Home")
-    /// inspired by OpenSky's pointing.js so local OCR label matching avoids false misses.
+    /// so local OCR label matching avoids false misses.
     static func cleanLabel(_ raw:String) -> String {
         var trimmed = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !trimmed.isEmpty else {return ""}
@@ -281,14 +281,17 @@ enum WindowReader {
         return image
     }
 
-    /// Renders subtle 0..1000 coordinate grid lines, Set-of-Mark badges, opaque pixel redaction bars for secrets,
-    /// and an optional high-contrast red retry crosshair onto a copy of the captured window image.
+    /// Renders an adaptive high-contrast 100-unit precision coordinate grid (auto-contrasted for light & dark canvases)
+    /// with on-canvas intersection coordinate pills, Set-of-Mark badges, opaque pixel redaction bars for secrets,
+    /// executed-stroke vertex pins, live pointer reticle, and an optional high-contrast red retry crosshair.
     static func annotate(
         _ image:CGImage,
         marks:[MarkBox],
         showGrid:Bool = true,
         retryCrosshair:NormalizedPoint? = nil,
-        blockedNormRects:[CGRect] = []
+        blockedNormRects:[CGRect] = [],
+        pointerNorm:NormalizedPoint? = nil,
+        anchorPins:[SpatialVertexPin] = []
     ) -> CGImage {
         let w = image.width, h = image.height
         guard w >= 80, h >= 80 else {return image}
@@ -330,20 +333,71 @@ enum WindowReader {
         }
 
         if showGrid {
-            ctx.setStrokeColor(CGColor(red:0.25,green:0.82,blue:1.0,alpha:0.22))
+            // Auto-contrast grid for light canvases (Excalidraw, Docs, Sheets) vs dark canvases (IDEs, dark web apps).
+            let isLightCanvas = SpatialAnchorLedger.estimateMeanLuminance(image) >= 0.55
+            let minorColor = isLightCanvas
+                ? CGColor(red:0.12, green:0.28, blue:0.58, alpha:0.20)
+                : CGColor(red:0.28, green:0.86, blue:1.0, alpha:0.18)
+            let majorColor = isLightCanvas
+                ? CGColor(red:0.08, green:0.22, blue:0.52, alpha:0.42)
+                : CGColor(red:0.28, green:0.88, blue:1.0, alpha:0.42)
+            let centerColor = isLightCanvas
+                ? CGColor(red:0.82, green:0.24, blue:0.14, alpha:0.32)
+                : CGColor(red:1.0, green:0.72, blue:0.25, alpha:0.34)
+            let tagBg = isLightCanvas
+                ? NSColor(red:0.08, green:0.14, blue:0.28, alpha:0.86)
+                : NSColor(red:0.04, green:0.12, blue:0.22, alpha:0.84)
+            let tagFg = isLightCanvas
+                ? NSColor(red:0.95, green:0.98, blue:1.0, alpha:0.98)
+                : NSColor(red:0.55, green:0.92, blue:1.0, alpha:0.98)
+            let interBg = isLightCanvas
+                ? NSColor(red:0.08, green:0.15, blue:0.32, alpha:0.68)
+                : NSColor(red:0.04, green:0.14, blue:0.26, alpha:0.68)
+
+            // 1) Minor 100-unit gridlines (100, 300, 500, 700, 900)
             ctx.setLineWidth(1)
-            let ticks = [200, 400, 600, 800]
-            let tickFont = max(10, min(14, fw * 0.011))
-            for t in ticks {
+            for t in [100, 300, 500, 700, 900] {
+                ctx.setStrokeColor(t == 500 ? centerColor : minorColor)
                 let x = fw * CGFloat(t) / 1000.0
                 let y = fh * CGFloat(t) / 1000.0
-                ctx.move(to:CGPoint(x:x, y:0))
-                ctx.addLine(to:CGPoint(x:x, y:fh))
-                ctx.move(to:CGPoint(x:0, y:y))
-                ctx.addLine(to:CGPoint(x:fw, y:y))
+                ctx.move(to:CGPoint(x:x, y:0)); ctx.addLine(to:CGPoint(x:x, y:fh))
+                ctx.move(to:CGPoint(x:0, y:y)); ctx.addLine(to:CGPoint(x:fw, y:y))
                 ctx.strokePath()
-                drawTag(String(t), at:CGPoint(x:x + 2, y:2), bg:NSColor(red:0.05,green:0.12,blue:0.2,alpha:0.78), fg:NSColor(red:0.55,green:0.9,blue:1.0,alpha:0.95), fontSize:tickFont)
-                drawTag(String(t), at:CGPoint(x:2, y:y + 2), bg:NSColor(red:0.05,green:0.12,blue:0.2,alpha:0.78), fg:NSColor(red:0.55,green:0.9,blue:1.0,alpha:0.95), fontSize:tickFont)
+            }
+
+            // 2) Major 200-unit gridlines (200, 400, 600, 800)
+            ctx.setStrokeColor(majorColor)
+            ctx.setLineWidth(1.25)
+            let majorTicks = [200, 400, 600, 800]
+            for t in majorTicks {
+                let x = fw * CGFloat(t) / 1000.0
+                let y = fh * CGFloat(t) / 1000.0
+                ctx.move(to:CGPoint(x:x, y:0)); ctx.addLine(to:CGPoint(x:x, y:fh))
+                ctx.move(to:CGPoint(x:0, y:y)); ctx.addLine(to:CGPoint(x:fw, y:y))
+                ctx.strokePath()
+            }
+
+            // 3) Top & left ruler ticks every 100 units
+            let tickFont = max(9.5, min(13, fw * 0.0105))
+            for t in stride(from: 100, through: 900, by: 100) {
+                let x = fw * CGFloat(t) / 1000.0
+                let y = fh * CGFloat(t) / 1000.0
+                drawTag(String(t), at:CGPoint(x:x + 2, y:2), bg:tagBg, fg:tagFg, fontSize:tickFont)
+                drawTag(String(t), at:CGPoint(x:2, y:y + 2), bg:tagBg, fg:tagFg, fontSize:tickFont)
+            }
+
+            // 4) On-canvas intersection coordinate labels so no point is ever >50 units from a labeled reference
+            if fw >= 480 && fh >= 300 {
+                let interFont = max(8.5, min(11, fw * 0.0085))
+                for gx in majorTicks {
+                    for gy in majorTicks {
+                        let ix = fw * CGFloat(gx) / 1000.0
+                        let iy = fh * CGFloat(gy) / 1000.0
+                        ctx.setFillColor(majorColor)
+                        ctx.fillEllipse(in: CGRect(x: ix - 2.5, y: iy - 2.5, width: 5, height: 5))
+                        drawTag("\(gx),\(gy)", at: CGPoint(x: ix + 4, y: iy + 3), bg: interBg, fg: tagFg, fontSize: interFont)
+                    }
+                }
             }
         }
 
@@ -367,6 +421,31 @@ enum WindowReader {
                 let bh = fh * nb.height / 1000.0
                 ctx.fill(CGRect(x:bx, y:by, width:bw, height:bh))
             }
+        }
+        if !anchorPins.isEmpty {
+            let pinFont = max(8.5, min(11, fw * 0.0085))
+            let pinBg = NSColor(red:0.62, green:0.08, blue:0.46, alpha:0.88)
+            for pin in anchorPins.prefix(12) {
+                let px = fw * CGFloat(pin.point.x) / 1000.0
+                let py = fh * CGFloat(pin.point.y) / 1000.0
+                ctx.setFillColor(CGColor(red:0.95, green:0.16, blue:0.68, alpha:0.95))
+                ctx.fillEllipse(in: CGRect(x: px - 3.5, y: py - 3.5, width: 7, height: 7))
+                ctx.setStrokeColor(CGColor(red:1, green:1, blue:1, alpha:0.95))
+                ctx.setLineWidth(1.2)
+                ctx.strokeEllipse(in: CGRect(x: px - 4.0, y: py - 4.0, width: 8, height: 8))
+                drawTag(pin.tag, at: CGPoint(x: px + 5, y: py - 12), bg: pinBg, fg: .white, fontSize: pinFont)
+            }
+        }
+        if let pointerNorm {
+            let px = fw * CGFloat(pointerNorm.x) / 1000.0
+            let py = fh * CGFloat(pointerNorm.y) / 1000.0
+            let r = max(7.0, min(fw, fh) * 0.009)
+            ctx.setStrokeColor(CGColor(red:0.06, green:0.74, blue:0.42, alpha:0.92))
+            ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2))
+            ctx.move(to: CGPoint(x: px - r * 1.4, y: py)); ctx.addLine(to: CGPoint(x: px + r * 1.4, y: py))
+            ctx.move(to: CGPoint(x: px, y: py - r * 1.4)); ctx.addLine(to: CGPoint(x: px, y: py + r * 1.4))
+            ctx.strokePath()
         }
         if let retryCrosshair {
             let cx = fw * CGFloat(retryCrosshair.x) / 1000.0

@@ -2,13 +2,14 @@
 
 All notable releases of **Blueski** are documented in this file.
 
-## [Unreleased]
-
-- **Blueski for Windows:** A new app in `windows/` with the same features as the Mac app: the orb and drawer, push-to-talk and hands-free voice, four modes, routines and app notes, camera and window tracking, sound triggers, live voice, and the same brains except Apple Intelligence. See the [Windows guide](windows/README.md).
-- **MCP server on Windows:** `blueski-mcp` reaches the Windows app over a named pipe that only the signed-in user can open.
-
 ## [V1.1.0]
 
+- **Blueski for Windows (`x86-64`):** First prebuilt Windows release (`Blueski-1.1.0-Windows.zip` and standalone `Blueski-1.1.0-Windows-x64.exe`, statically linked MSVC CRT + scrubbed build paths) featuring the floating orb/drawer, `Alt + Space` push-to-talk and hands-free voice, local Whisper STT, four modes, routines and app notes, MediaPipe camera/window tracking, YAMNet sound triggers, live voice, and named-pipe `blueski-mcp.exe`. See the [Windows guide](windows/README.md).
+- **Zero-hardcoding Metacognitive Thinking Engine (macOS):** Dynamically controls thinking budgets across all 7 brains (`0-THINK` by default for fast GUI actions, escalating to `DEEP` only via on-device neural cognitive-load gating, 1-token model self-escalation, or runtime stall recovery, then cooling back to `0-THINK`), with Settings override (`Auto` / `Always 0-Think` / `Always Deep`) and live HUD pills.
+- **Zero-Output-Latency Action Streaming & Early Cutoff (macOS):** Sub-line `done` cutoff in `StreamingLineActionExtractor`, removal of pre-action `"note"` JSON bloat, tight `maxOutputTokens` on `0-THINK` action turns, and closing-chatter interruption in `CodexAppServer`.
+- **Precision Spatial Vision & Convergent Drag Engine (macOS):** Auto-contrast 100-unit coordinate grid with 200-unit intersection labels, magenta executed-stroke vertex pins, green live cursor reticle, `SpatialAnchorLedger` geometric vertex ledger, hover-settled `dragNormalized`, multi-point continuous `path` dragging, and `1280px @ 0.78` spatial capture fidelity.
+- **Core Runtime Systems (macOS):** Mid-Flight Live Steering (`turn/steer` + instant waiter wakeup without restarting), zero-hardcoding Parameterized Skill Compiler (structural slot lifting + `SafetyGuard` validation + OS-speed replay), RAM-only 30s Episodic Visual Ring Buffer (`recall_frame` / `recall_transient` + instant privacy wipe), Multi-Step Time-Travel Undo & 5-minute Negative Memory, live `AXMenuBar` action discovery, and macOS Spotlight launcher integration.
+- **Unified macOS & Windows GitHub Release workflow:** Tagging `V*` automatically builds and publishes clearly separated macOS (`Blueski-*-Mac.dmg`, `Blueski-*-Mac.zip`, `SHA256SUMS-Mac.txt`) and Windows (`Blueski-*-Windows.zip`, `Blueski-*-Windows-x64.exe`, `SHA256SUMS-Windows.txt`) release assets.
 - **Unleash mode & interactive pause/resume:** One-click Unleash toggle for zero-confirmation workflows, plus voice/text `pause`, read-only Q&A, mid-task steer, and `resume` keeping partially typed progress.
 - **0 ms Live Scroll & expanded Tier-0 commands:** Mid-speech smooth ease-out pixel scrolling (`scrollSmooth`) with 10s Scroll Flow (`"more"`, `"up"`), chrome-safe retargeting without cursor warp, window tiling (`tile left/right`, `maximize`), hardware media keys, `copy link`, and multi-step `"rewind that"` (`ActionJournal`).
 - **Continuous loop, Turn-1 speculation & OpenAI Realtime WebRTC:** Live changed-frame `ScreenCaptureKit` buffer (`LiveScreenFeed`), `SpeculativeEngine` Turn-1 draft buffering, duplicate-frame elision, missed-click red crosshair retries, immediate per-action receipts (`ActionExecutionReceipt`), and OpenAI Realtime WebRTC (`Opus` + `H.264` + DataChannel) with WebSocket fallback.

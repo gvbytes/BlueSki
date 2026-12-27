@@ -67,7 +67,7 @@ private final class CameraFrameGrabber: NSObject, AVCaptureVideoDataOutputSample
     }
 }
 
-/// Live Skydive-style Mac camera controller with mirrored preview HUD & crisp un-mirrored frame capture.
+/// Live Mac camera controller with mirrored preview HUD & crisp un-mirrored frame capture.
 @MainActor final class CameraController: ObservableObject {
     @Published var liveTask:LiveDisplay?
     private var captureID = UUID()

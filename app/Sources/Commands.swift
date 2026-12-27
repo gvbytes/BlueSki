@@ -1,7 +1,8 @@
 import Foundation
+import NaturalLanguage
 
 enum Command: Equatable {
-    case siteSearch(String,String), visit(Visit), pointer, pointerDouble, pointerRight, moveXY(NormalizedPoint), moveRel(RelativeMove), clickXY(NormalizedPoint), doubleClickXY(NormalizedPoint), rightClickXY(NormalizedPoint), dragXY(from:NormalizedPoint, to:NormalizedPoint, modifiers:[String] = []), wait(Int), key(Shortcut), mediaKey(keyType:Int32, repeatCount:Int, label:String), tileWindow(WindowTileLayout), copyLink, rewind, pixels(Int), pageScroll(Double), scrollMore, scrollMoreScaled(Double), read, ask(String), search(String), open(String), show, point(String), press(String), type(String), scroll(Int), screenshot(windowOnly:Bool, destination:String?), copyLatestScreenshot(String), moveLatestScreenshot(String), createFolder(name:String, parent:String?), openFolder(String), recordScreen(Int), openScreenRecorder, annotateBox(x:Int, y:Int, w:Int, h:Int, text:String?), annotateCircle(x:Int, y:Int, r:Int, text:String?), annotateLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String?), annotateLabel(x:Int, y:Int, text:String), cameraOpen, cameraTask(String), stop, unknown(String)
+    case siteSearch(String,String), visit(Visit), pointer, pointerDouble, pointerRight, moveXY(NormalizedPoint), moveRel(RelativeMove), clickXY(NormalizedPoint), doubleClickXY(NormalizedPoint), rightClickXY(NormalizedPoint), dragXY(from:NormalizedPoint, to:NormalizedPoint, modifiers:[String] = []), pathXY(points:[NormalizedPoint], modifiers:[String] = []), wait(Int), key(Shortcut), mediaKey(keyType:Int32, repeatCount:Int, label:String), tileWindow(WindowTileLayout), copyLink, rewind, pixels(Int), pageScroll(Double), scrollMore, scrollMoreScaled(Double), read, ask(String), search(String), open(String), show, point(String), press(String), type(String), scroll(Int), screenshot(windowOnly:Bool, destination:String?), copyLatestScreenshot(String), moveLatestScreenshot(String), createFolder(name:String, parent:String?), openFolder(String), recordScreen(Int), openScreenRecorder, annotateBox(x:Int, y:Int, w:Int, h:Int, text:String?), annotateCircle(x:Int, y:Int, r:Int, text:String?), annotateLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String?), annotateLabel(x:Int, y:Int, text:String), cameraOpen, cameraTask(String), stop, unknown(String)
 
     /// Parse drag coordinates with optional modifier keys (`"350,300->550,500"`, `"350,300->550,500|shift"`, `"350,300 to 550,500|shift+alt"`).
     static func parseDragSpec(_ raw:String) -> (from:NormalizedPoint, to:NormalizedPoint, modifiers:[String])? {
@@ -216,7 +217,7 @@ enum Command: Equatable {
         if s.hasPrefix("ask ") {return .ask(String(input.dropFirst(4)))}
         if s.hasPrefix("find text ") {return .search(String(input.dropFirst(10)))}
         if let cam = parseCamera(input, lower:s) {return cam}
-        if let shot = parseScreenshotOrFile(input, lower:s) {return shot}
+        if let shot = parseScreenshotOrFile(input, lower:s, installed:installed) {return shot}
         if ["read screen","read window","read this window","read my screen","what's on screen","what is on my screen","read the screen"].contains(s) {return .read}
         if ["summarize","summarise","summarize this","summarize window","summarize screen","summarize this window"].contains(s) {return .ask("Summarize this window in three short bullet points.")}
         if ["double click","double-click","double click here","double click there","double click it","double click that"].contains(s) {return .pointerDouble}
@@ -358,38 +359,8 @@ enum Command: Equatable {
             let text = String(input.dropFirst(6)).trimmingCharacters(in:.whitespacesAndNewlines)
             if !text.isEmpty { return .annotateLabel(x:500, y:400, text:text) }
         }
-        let instantShortcuts:[String:String] = [
-            "new tab":"cmd+t","open new tab":"cmd+t","open a new tab":"cmd+t",
-            "close tab":"cmd+w","close this tab":"cmd+w","close the tab":"cmd+w","close window":"cmd+w","close this window":"cmd+w",
-            "open incognito":"cmd+shift+n","open incognito window":"cmd+shift+n","open incognito tab":"cmd+shift+n",
-            "new incognito":"cmd+shift+n","new incognito window":"cmd+shift+n","incognito":"cmd+shift+n","incognito mode":"cmd+shift+n",
-            "open private window":"cmd+shift+n","new private window":"cmd+shift+n",
-            "reopen tab":"cmd+shift+t","reopen closed tab":"cmd+shift+t","reopen last tab":"cmd+shift+t","undo close tab":"cmd+shift+t",
-            "scroll to top":"cmd+up","top of page":"cmd+up","scroll to bottom":"cmd+down","bottom of page":"cmd+down",
-            "next window":"cmd+`","switch window":"cmd+`","switch app":"cmd+tab","next app":"cmd+tab",
-            "hard refresh":"cmd+shift+r","hard reload":"cmd+shift+r",
-            "refresh":"cmd+r","reload":"cmd+r","reload page":"cmd+r","refresh page":"cmd+r","reload this page":"cmd+r","refresh this page":"cmd+r",
-            "go back":"cmd+left","navigate back":"cmd+left","previous page":"cmd+left",
-            "go forward":"cmd+right","navigate forward":"cmd+right","next page":"cmd+right",
-            "copy":"cmd+c","copy that":"cmd+c","copy selection":"cmd+c",
-            "paste":"cmd+v","paste it":"cmd+v","paste here":"cmd+v",
-            "undo":"cmd+z","undo that":"cmd+z",
-            "redo":"cmd+shift+z","redo that":"cmd+shift+z",
-            "select all":"cmd+a",
-            "save file":"cmd+s","save document":"cmd+s",
-            "new window":"cmd+n","open new window":"cmd+n","new note":"cmd+n","new document":"cmd+n","create a new note":"cmd+n","create new note":"cmd+n",
-            "address bar":"cmd+l","focus address bar":"cmd+l","location bar":"cmd+l",
-            "find on page":"cmd+f","search page":"cmd+f",
-            "find next":"cmd+g","find previous":"cmd+shift+g",
-            "next tab":"cmd+shift+]","switch tab":"cmd+shift+]","previous tab":"cmd+shift+[","prev tab":"cmd+shift+[",
-            "zoom in":"cmd+=","make it bigger":"cmd+=","zoom out":"cmd+-","make it smaller":"cmd+-","reset zoom":"cmd+0","actual size":"cmd+0",
-            "minimize":"cmd+m","minimize window":"cmd+m","minimize this window":"cmd+m","hide app":"cmd+h","hide window":"cmd+h",
-            "press enter":"enter","hit enter":"enter","press escape":"escape",
-            "skip forward":"l","skip 10 seconds":"l","forward 10 seconds":"l",
-            "rewind 10 seconds":"j","back 10 seconds":"j","go back 10 seconds":"j",
-            "toggle captions":"c","captions on":"c","captions off":"c"
-        ]
-        if let chord = instantShortcuts[s], let key = Shortcut.parse(chord) { return .key(key) }
+        // Zero hardcoded app/browser shortcut tables: native app shortcuts ("New Tab", "Close Tab",
+        // "Reload", "Copy", "Zoom In", etc.) are discovered dynamically from macOS AXMenuBar by OSActionGraph.
         if strictInstant {
             for prefix in ["open ","launch ","switch to "] where s.hasPrefix(prefix) {
                 let rawTarget = String(input.dropFirst(prefix.count))
@@ -455,23 +426,12 @@ enum Command: Equatable {
         if ["open camera","open the camera","start camera","turn on camera","show camera","launch camera","camera"].contains(s) {
             return .cameraOpen
         }
-        let cameraTriggers = [
-            "open camera ","open the camera ","start camera ","turn on camera ","use camera ","use the camera ",
-            "with camera ","with the camera ","look through camera","look through the camera",
-            "look at what i'm holding","look at what im holding","look at what i am holding",
-            "read what i'm holding","read what im holding","read what i am holding",
-            "see what i'm holding","see what im holding","check what i'm holding",
-            "look at my diary","read my diary","scan my diary","read my notebook","scan my notebook",
-            "look at my notebook","scan my whiteboard","read my whiteboard","look at my whiteboard"
+        let cameraLeads = [
+            "open camera ", "open the camera ", "start camera ", "turn on camera ",
+            "use camera ", "use the camera ", "with camera ", "with the camera ",
+            "look through camera", "look through the camera"
         ]
-        if cameraTriggers.contains(where:{s.hasPrefix($0) || s.contains($0)}) {
-            return .cameraTask(input)
-        }
-        if (s.contains("holding") || s.contains("holdin"))
-            && (s.contains("diary") || s.contains("notebook") || s.contains("paper") || s.contains("hand") || s.contains("whiteboard") || s.contains("task") || s.contains("read") || s.contains("execute") || s.contains("solve") || s.contains("look")) {
-            return .cameraTask(input)
-        }
-        if s.contains("camera") && (s.contains("diary") || s.contains("notebook") || s.contains("whiteboard") || s.contains("holding") || s.contains("holdin")) {
+        if cameraLeads.contains(where: { s.hasPrefix($0) }) {
             return .cameraTask(input)
         }
         return nil
@@ -524,15 +484,39 @@ enum Command: Equatable {
         return .openScreenRecorder
     }
 
-    static func parseScreenshotOrFile(_ input:String, lower s:String) -> Command? {
-        let folderMap:[String:String] = [
-            "open downloads":"Downloads","open my downloads":"Downloads","open downloads folder":"Downloads","open the downloads folder":"Downloads",
-            "open desktop":"Desktop","open my desktop":"Desktop","open desktop folder":"Desktop",
-            "open documents":"Documents","open my documents":"Documents","open documents folder":"Documents",
-            "open pictures":"Pictures","open my pictures":"Pictures","open pictures folder":"Pictures",
-            "open movies":"Movies","open music":"Music","open home folder":"~"
-        ]
-        if let dir = folderMap[s] {return .openFolder(dir)}
+    /// Dynamically resolve `"open [my|the] <HomeSubdir> [folder]"` against actual directories in `$HOME` (zero hardcoded folder table).
+    private static func dynamicHomeFolder(lower s: String, installed: ((String) -> Bool)? = nil) -> String? {
+        guard s.hasPrefix("open ") else { return nil }
+        var rest = String(s.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        for art in ["my ", "the "] where rest.hasPrefix(art) {
+            rest = String(rest.dropFirst(art.count)).trimmingCharacters(in: .whitespaces)
+        }
+        if rest == "home folder" || rest == "home directory" { return "~" }
+        let explicitFolder = rest.hasSuffix(" folder")
+        if explicitFolder {
+            rest = String(rest.dropLast(7)).trimmingCharacters(in: .whitespaces)
+        }
+        guard !rest.isEmpty, !rest.contains("/"), !rest.contains(" ") else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: home,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        for item in entries {
+            let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir && item.lastPathComponent.caseInsensitiveCompare(rest) == .orderedSame {
+                if !explicitFolder, let installed, installed(item.lastPathComponent) {
+                    return nil
+                }
+                return item.lastPathComponent
+            }
+        }
+        return nil
+    }
+
+    static func parseScreenshotOrFile(_ input:String, lower s:String, installed: ((String) -> Bool)? = nil) -> Command? {
+        if let dir = dynamicHomeFolder(lower: s, installed: installed) { return .openFolder(dir) }
 
         // Create folder: "create a folder called Physics on Desktop" / "make folder Demo in Downloads"
         if let rx = try? NSRegularExpression(pattern:#"(?i)^(?:create|make|new)\s+(?:a\s+)?(?:new\s+)?(?:folder|directory)(?:\s+(?:called|named))?\s+["“]?([^"”]+?)["”]?(?:\s+(?:in|on|inside|under)\s+(.+))?$"#),
@@ -717,26 +701,24 @@ func matches(_ query:String, in labels:[String]) -> [Int] {
     if !exact.isEmpty {return exact}
     let contains = labels.indices.filter { labels[$0].localizedCaseInsensitiveContains(query) }
     if !contains.isEmpty {return contains}
-    // Synonym fallback for common UI intents (<1 ms, zero LLM).
-    let synonyms:[String:[String]] = [
-        "messages":["chat","open chat","direct messages","dm","dms","inbox"],
-        "message":["chat","open chat","direct message","dm","inbox"],
-        "chat":["messages","open chat","direct messages","dm"],
-        "dms":["chat","open chat","messages","direct messages"],
-        "notifications":["alerts","bell","inbox","activity"],
-        "bell":["notifications","alerts"],
-        "settings":["preferences","gear","options","account settings"],
-        "preferences":["settings","options"],
-        "search":["find","search bar","address and search bar","query"],
-        "compose":["new message","new email","new post","create","write"],
-        "profile":["account","avatar","user menu"],
-        "close":["dismiss","cancel","exit"]
-    ]
-    if let alts = synonyms[q] {
-        for alt in alts {
-            let hits = labels.indices.filter { labels[$0].lowercased() == alt || labels[$0].localizedCaseInsensitiveContains(alt) }
-            if !hits.isEmpty {return hits}
+    // Dynamic on-device NLEmbedding word similarity fallback (zero hardcoded synonym lists).
+    if let we = NLEmbedding.wordEmbedding(for: .english), !q.contains(" "), q.count >= 3 {
+        var bestIdx: Int? = nil
+        var bestDist = 0.88
+        for idx in labels.indices {
+            let words = labels[idx].lowercased()
+                .split(whereSeparator: { !$0.isLetter })
+                .map(String.init)
+                .filter { $0.count >= 3 }
+            for w in words {
+                let d = we.distance(between: q, and: w)
+                if d.isFinite && d < bestDist {
+                    bestDist = d
+                    bestIdx = idx
+                }
+            }
         }
+        if let bestIdx { return [bestIdx] }
     }
     return []
 }

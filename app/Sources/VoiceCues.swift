@@ -48,7 +48,7 @@ enum VoiceDrainPolicy {
     }
 }
 
-/// Non-blocking, toggleable local earcon player (matches Skydive's subtle start/end voice cues).
+/// Non-blocking, toggleable local earcon player for subtle start/end voice cues.
 final class VoiceCues: @unchecked Sendable {
     static let shared = VoiceCues()
     static let enabledKey = "voiceCuesEnabled"

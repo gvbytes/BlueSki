@@ -543,7 +543,7 @@ server.serve_forever()
     }
 }
 
-/// Early push-to-talk Whisper gate (mirrors Freefall `EarlyTranscriber`):
+/// Early push-to-talk Whisper gate:
 /// while the PTT key is still held down, once a `250 ms` quiet pause occurs after speech,
 /// Whisper starts final-quality transcription early, cancelling only if soft post-snapshot speech follows.
 enum EarlySpeechGate {
@@ -960,6 +960,16 @@ enum EarlySpeechGate {
             apple.onLevel = onLevel
             local.onLevel = onLevel
         }
+    }
+
+    var contextualStringsProvider:(() -> [String])? = nil {
+        didSet {
+            apple.contextualStringsProvider = contextualStringsProvider
+        }
+    }
+
+    var latestCaptureBundle:SpeechCaptureBundle {
+        active === apple || active == nil ? apple.latestCaptureBundle : .empty
     }
 
     func stop() {
