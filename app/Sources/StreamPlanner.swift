@@ -20,7 +20,7 @@ struct StreamingStepExtractor {
 
     init(allowedActions: [String], maxSteps: Int = 4) {
         self.allowedActions = Set(allowedActions)
-        self.maxSteps = max(1, min(6, maxSteps))
+        self.maxSteps = max(1, min(8, maxSteps))
         self.scanIndex = buffer.startIndex
     }
 
@@ -112,10 +112,18 @@ struct StreamingStepExtractor {
         return String(note.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
     }
 
-    /// Fallback finalize when a provider returns a single-action JSON `{"action":...,"argument":...}` without `"steps"`.
+    /// Fallback finalize when a provider returns a single-action JSON `{"action":...,"argument":...}` or `{"done":...}` without `"steps"`.
     func finishFallback(actions: [String]) throws -> [Decision] {
         guard !rejected else {throw AgentError.invalid}
         if emittedCount > 0 { return [] }
+        if let obj = ModelConfig.extractJSONObject(from: buffer) {
+            if let doneText = obj["done"] as? String {
+                return [Decision(action: "done", argument: doneText.trimmingCharacters(in: .whitespacesAndNewlines))]
+            }
+            if let answerText = obj["answer"] as? String {
+                return [Decision(action: "answer", argument: answerText.trimmingCharacters(in: .whitespacesAndNewlines))]
+            }
+        }
         let batch = try ModelConfig.parseBatch(text: buffer, actions: actions)
         return batch.steps
     }
@@ -162,13 +170,19 @@ struct StreamingStepExtractor {
     private func parseStepObject(_ jsonText: String) -> Decision? {
         guard let data = jsonText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let action = obj["action"] as? String,
-              allowedActions.contains(action),
-              let rawArg = obj["argument"] as? String else {
+              let rawAction = (obj["action"] as? String) ?? (obj["tool"] as? String) else {
             return nil
         }
-        let arg = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !arg.isEmpty, arg.count <= 4000 else { return nil }
+        let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard allowedActions.contains(action) else { return nil }
+        let rawArg = (obj["argument"] as? String) ?? (obj["arg"] as? String) ?? ""
+        let arg = (action == "type" || action == "paste")
+            ? rawArg
+            : rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if arg.isEmpty && !FastActionDSL.zeroArgActions.contains(action) {
+            return nil
+        }
+        guard arg.count <= 8000 else { return nil }
         return Decision(action: action, argument: arg)
     }
 }
@@ -280,22 +294,48 @@ enum StreamPlanner {
         allowedActions: [String] = FastActionDSL.allLoopActions,
         thinkingLevel: ThinkingLevel = .off,
         silentAction: Bool = false,
+        nativeJSON: Bool = false,
+        onThought: (@Sendable (String) -> Void)? = nil,
         onItem: @escaping @MainActor (FastStreamItem) async throws -> Bool
     ) async throws -> (rawText: String, emitted: Int) {
+        let allowedSet = Set(allowedActions)
         var extractor = StreamingLineActionExtractor(allowedActions: allowedActions, earlyCutDone: silentAction)
+        var jsonExtractor = StreamingStepExtractor(allowedActions: allowedActions, maxSteps: 8)
+        let useAntigravityJSON = (config.backend == .antigravity && nativeJSON)
         let maxTokens = OutputBudget.maxOutputTokens(silentAction: silentAction, thinkingLevel: thinkingLevel, lineDSL: true)
         var emittedCount = 0
         var haltedEarly = false
+        var rawAccumulated = ""
+
+        @MainActor func emitItem(_ item: FastStreamItem) async throws -> Bool {
+            if item != .noop { emittedCount += 1 }
+            let keepGoing = try await onItem(item)
+            if !keepGoing {
+                haltedEarly = true
+                return false
+            }
+            return true
+        }
 
         @MainActor func processDelta(_ delta: String) async throws -> Bool {
+            rawAccumulated.append(delta)
+            if useAntigravityJSON {
+                if !jsonExtractor.rejected {
+                    if let steps = try? jsonExtractor.feed(delta) {
+                        for step in steps {
+                            if let item = FastActionDSL.fromJSONStep(action: step.action, argument: step.argument, allowedActions: allowedSet) {
+                                let keep = try await emitItem(item)
+                                if !keep { return false }
+                            }
+                        }
+                    }
+                }
+                return true
+            }
             let ready = extractor.feed(delta)
             for item in ready {
-                if item != .noop { emittedCount += 1 }
-                let keepGoing = try await onItem(item)
-                if !keepGoing {
-                    haltedEarly = true
-                    return false
-                }
+                let keep = try await emitItem(item)
+                if !keep { return false }
             }
             return true
         }
@@ -323,15 +363,17 @@ enum StreamPlanner {
             let transcript = HarnessRuntime.shared.isACPSessionWarm
                 ? (messages.last?.text ?? "")
                 : messages.suffix(4).map { "\($0.role.uppercased()): \($0.text)" }.joined(separator: "\n")
-            let latestImg = messages.last(where: { $0.image != nil })?.image
+            let latestImg = messages.last?.image
             let (stream, cancelStream) = try HarnessRuntime.shared.startAntigravityStream(
                 model: config.effectiveModel,
                 system: system,
                 context: transcript,
                 actions: allowedActions,
                 image: latestImg,
-                lineDSL: true,
-                thinkingLevel: thinkingLevel
+                lineDSL: !useAntigravityJSON,
+                nativeJSON: useAntigravityJSON,
+                thinkingLevel: thinkingLevel,
+                onThought: onThought
             )
             do {
                 for try await delta in stream {
@@ -404,13 +446,32 @@ enum StreamPlanner {
         }
 
         if !haltedEarly {
-            for item in extractor.finish() {
-                if item != .noop { emittedCount += 1 }
-                let keepGoing = try await onItem(item)
-                if !keepGoing { break }
+            if useAntigravityJSON {
+                if emittedCount == 0 {
+                    if let fallbackSteps = try? jsonExtractor.finishFallback(actions: allowedActions), !fallbackSteps.isEmpty {
+                        for step in fallbackSteps {
+                            if let item = FastActionDSL.fromJSONStep(action: step.action, argument: step.argument, allowedActions: allowedSet) {
+                                let keep = try await emitItem(item)
+                                if !keep { break }
+                            }
+                        }
+                    } else {
+                        // Graceful fallback if the model emitted raw line-DSL commands instead of JSON.
+                        var lineFallback = StreamingLineActionExtractor(allowedActions: allowedActions, earlyCutDone: silentAction)
+                        for item in lineFallback.feed(rawAccumulated) + lineFallback.finish() {
+                            let keep = try await emitItem(item)
+                            if !keep { break }
+                        }
+                    }
+                }
+            } else {
+                for item in extractor.finish() {
+                    let keep = try await emitItem(item)
+                    if !keep { break }
+                }
             }
         }
-        return (extractor.fullText, emittedCount)
+        return (useAntigravityJSON ? rawAccumulated : extractor.fullText, emittedCount)
     }
 
     /// Stream steps from the provider and invoke `onStep(step, index)` immediately as each step completes.

@@ -39,6 +39,8 @@ enum RuntimeFeatureTests {
         testTimeTravelUndo()
         testSpatialPrecisionVisionAndPath()
         testOutputBudgetAndEarlyCutoff()
+        testAntigravityEngineUpgrades()
+        await testRound2VoiceSafetyStabilityAndDetour()
 
         print("Runtime feature tests: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
@@ -1110,5 +1112,196 @@ enum RuntimeFeatureTests {
         if let locReq = try? ModelConfig(backend: .local, model: "qwen3:8b", secret: "", port: "11434").conversationPayload(system: "s", messages: sampleMsgs, actions: ["click"], thinkingLevel: .off, maxOutputTokens: 160) {
             check(jsonBody(locReq)["max_tokens"] as? Int == 160, "Local/OpenRouter wires max_tokens = 160")
         } else { check(false, "Local max_tokens build failed") }
+    }
+
+    static func testAntigravityEngineUpgrades() {
+        // 1. Default fast Antigravity model is gemini-helium-low
+        check(CLILocator.defaultModel(for: .antigravity) == "gemini-helium-low", "Antigravity defaults to gemini-helium-low")
+        check(CLILocator.presetModels(for: .antigravity).first == "gemini-helium-low", "Antigravity presets list gemini-helium-low first")
+
+        // 2. Native ACP _meta.antigravity.systemPrompt.append injection
+        let withAppend = HarnessRuntime.agyACPSessionNewParams(cwd: "/tmp/empty", systemPrompt: "KERNEL", supportsSystemPromptAppend: true)
+        let appendText = (((withAppend["_meta"] as? [String: Any])?["antigravity"] as? [String: Any])?["systemPrompt"] as? [String: Any])?["append"] as? String
+        check(appendText == "KERNEL", "session/new injects _meta.antigravity.systemPrompt.append when supported")
+        let withoutAppend = HarnessRuntime.agyACPSessionNewParams(cwd: "/tmp/empty", systemPrompt: "KERNEL", supportsSystemPromptAppend: false)
+        check(withoutAppend["_meta"] == nil, "session/new omits _meta when server does not advertise systemPrompt.append")
+
+        // 3. Permission request prefers explicit reject_once optionId, falls back to cancelled
+        let permWithReject = HarnessRuntime.agyACPPermissionResponse(id: 77, params: [
+            "options": [
+                ["kind": "allow_once", "optionId": "allow-1"],
+                ["kind": "reject_once", "optionId": "reject-1"]
+            ]
+        ])
+        let selOutcome = (permWithReject["result"] as? [String: Any])?["outcome"] as? [String: Any]
+        check(selOutcome?["outcome"] as? String == "selected" && selOutcome?["optionId"] as? String == "reject-1", "Permission response selects reject_once optionId cleanly")
+        let permFallback = HarnessRuntime.agyACPPermissionResponse(id: 78, params: nil)
+        let fbOutcome = (permFallback["result"] as? [String: Any])?["outcome"] as? [String: Any]
+        check(fbOutcome?["outcome"] as? String == "cancelled", "Permission response falls back to cancelled when no options provided")
+
+        // 4. Live agent_thought_chunk parsing
+        let thoughtEv = HarnessRuntime.parseACPStreamEvent([
+            "method": "session/update",
+            "params": [
+                "sessionId": "sid-1",
+                "update": ["sessionUpdate": "agent_thought_chunk", "content": ["type": "text", "text": "Checking tabs"]]
+            ]
+        ], requestID: 1, expectedSessionID: "sid-1")
+        check(thoughtEv.thoughtDelta == "Checking tabs" && thoughtEv.delta == nil, "ACP stream parses agent_thought_chunk separately from message chunks")
+
+        // 5. Rich Control compact formatting with overlay layer, role, value, focus, state
+        let dummyAX = AXUIElementCreateSystemWide()
+        let win = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        let richCtrl = Control(
+            item: dummyAX,
+            label: "Email",
+            frame: CGRect(x: 400, y: 280, width: 200, height: 40),
+            windowBounds: win,
+            inWebArea: true,
+            shortRole: "edit",
+            valuePreview: "user@example.com",
+            stateTags: ["focused"],
+            overlayLayer: "Dialog"
+        )
+        let line = richCtrl.compactLine(index: 2)
+        check(line.contains("[2] [Dialog] edit \"Email\" val=\"user@example.com\" focused @(500,300)"), "Control.compactLine formats rich overlay/role/value/state metadata")
+
+        // 6. Browser tab match scoring (zero hardcoding)
+        check(BrowserContext.scoreTabMatch(title: "GitHub - gvbytes/BlueSki", query: "GitHub - gvbytes/BlueSki") == 100, "Exact tab match scores 100")
+        check(BrowserContext.scoreTabMatch(title: "GitHub - gvbytes/BlueSki", query: "github") >= 80, "Prefix tab match ranks high")
+        check(BrowserContext.scoreTabMatch(title: "GitHub - gvbytes/BlueSki", query: "blueski") >= 70, "Substring tab match ranks well")
+        check(BrowserContext.scoreTabMatch(title: "YouTube — Music", query: "calendar") == 0, "Unrelated tab scores 0")
+
+        // 7. DOM-first vision gate + adaptive frame resolution
+        check(!ContinuousLoopConfig.shouldAttachImage(
+            backend: .antigravity, controlCount: 18, isContinuous: false, isReadOnlyQuestion: false,
+            needsDetail: false, isLocateQuery: false, explicitScreenshotRequested: false,
+            hasRetryCrosshair: false, hadFailureOrStall: false
+        ), "DOM-first gate skips image upload on rich-AX Antigravity turn")
+        check(ContinuousLoopConfig.shouldAttachImage(
+            backend: .antigravity, controlCount: 3, isContinuous: false, isReadOnlyQuestion: false,
+            needsDetail: false, isLocateQuery: false, explicitScreenshotRequested: false,
+            hasRetryCrosshair: false, hadFailureOrStall: false
+        ), "DOM-first gate attaches image on sparse/canvas UI (<6 controls)")
+        check(ContinuousLoopConfig.shouldAttachImage(
+            backend: .antigravity, controlCount: 25, isContinuous: false, isReadOnlyQuestion: false,
+            needsDetail: false, isLocateQuery: false, explicitScreenshotRequested: true,
+            hasRetryCrosshair: false, hadFailureOrStall: false
+        ), "DOM-first gate attaches image immediately on explicit screenshot action")
+        check(ContinuousLoopConfig.adaptiveFrameMaxEdge(backend: .antigravity, isContinuous: false, needsDetail: false) == 768, "Antigravity normal visual turns use compact 768px maxEdge")
+        check(ContinuousLoopConfig.adaptiveFrameMaxEdge(backend: .antigravity, isContinuous: false, needsDetail: true) == 1280, "Detailed text/read turns retain full 1280px maxEdge")
+
+        // 8. Native JSON steps-first extractor + new actions (paste, switch_tab, wait_for, screenshot, zero-arg done)
+        var jsonExt = StreamingStepExtractor(allowedActions: FastActionDSL.allLoopActions, maxSteps: 8)
+        let s1 = (try? jsonExt.feed("{\"steps\":[{\"action\":\"switch_tab\",\"argument\":\"GitHub\"},")) ?? []
+        check(s1 == [Decision(action: "switch_tab", argument: "GitHub")], "StreamingStepExtractor yields switch_tab immediately mid-stream")
+        let s2 = (try? jsonExt.feed("{\"action\":\"paste\",\"argument\":\"Line 1\\nLine 2\"},{\"action\":\"wait_for\",\"argument\":\"Submit | 2500\"},{\"action\":\"screenshot\",\"argument\":\"\"},{\"action\":\"done\",\"argument\":\"\"}]}")) ?? []
+        check(s2.count == 4, "StreamingStepExtractor parses paste, wait_for, zero-arg screenshot, and zero-arg done")
+        check(FastActionDSL.fromJSONStep(action: "switch_tab", argument: "GitHub") == .switchTab(query: "GitHub"), "fromJSONStep maps switch_tab")
+        check(FastActionDSL.fromJSONStep(action: "paste", argument: "Line 1\nLine 2") == .paste(text: "Line 1\nLine 2"), "fromJSONStep preserves multiline verbatim paste")
+        check(FastActionDSL.fromJSONStep(action: "wait_for", argument: "Submit | 2500") == .waitFor(label: "Submit", timeoutMs: 2500), "fromJSONStep maps wait_for with custom timeout")
+        check(FastActionDSL.fromJSONStep(action: "screenshot", argument: "") == .requestScreenshot, "fromJSONStep maps zero-arg screenshot")
+        check(FastActionDSL.fromJSONStep(action: "done", argument: "") == .done(""), "fromJSONStep maps zero-arg done")
+
+        var doneOnlyExt = StreamingStepExtractor(allowedActions: FastActionDSL.allLoopActions, maxSteps: 8)
+        _ = try? doneOnlyExt.feed("{\"done\":\"All set\"}")
+        let doneFallback = (try? doneOnlyExt.finishFallback(actions: FastActionDSL.allLoopActions)) ?? []
+        check(doneFallback == [Decision(action: "done", argument: "All set")], "StreamingStepExtractor handles top-level {\"done\":\"...\"} fallback")
+
+        // 9. Compact Antigravity kernel stays lean for fast prompt ingestion
+        let kernel = AntigravityFastKernel.systemPrompt(unleashed: false)
+        check(kernel.count < 2600 && kernel.contains("\"steps\"") && kernel.contains("switch_tab") && kernel.contains("paste"), "AntigravityFastKernel is compact and documents native JSON actions")
+    }
+
+    static func testRound2VoiceSafetyStabilityAndDetour() async {
+        // 1. SafetyProfile (Balanced default vs Strict vs Unleashed)
+        let prevOverride = SafetyProfile.processOverride
+        defer { SafetyProfile.processOverride = prevOverride }
+        SafetyProfile.processOverride = .balanced
+        check(SafetyProfile.selected() == .balanced, "SafetyProfile override resolves Balanced")
+        check(SafetyGuard.evaluate(shortcut: Shortcut.parse("cmd+w")!, unleashed: false) == .allow, "Balanced allows Cmd+W without nag modal")
+        check(SafetyGuard.evaluate(shortcut: Shortcut.parse("cmd+s")!, unleashed: false) == .allow, "Balanced allows Cmd+S without nag modal")
+        check(SafetyGuard.evaluate(shortcut: Shortcut.parse("cmd+k")!, unleashed: false) == .allow, "Balanced allows Cmd+K without nag modal")
+        check(SemanticSafetyGate.tier1Probe(action: "open", argument: "Terminal", unleashed: false) == .clean, "Balanced allows opening Terminal without nag modal")
+        if case .deny = SafetyGuard.evaluate(shortcut: Shortcut.parse("cmd+q")!, unleashed: false) {
+            passed += 1
+        } else {
+            check(false, "Balanced still blocks Cmd+Q")
+        }
+        if case .deny = SafetyGuard.evaluate(isSecureField: true, unleashed: false) {
+            passed += 1
+        } else {
+            check(false, "Balanced still denies secure password fields")
+        }
+        if case .confirm = SafetyGuard.evaluate(label: "Delete account", unleashed: false) {
+            passed += 1
+        } else {
+            check(false, "Balanced still confirms Delete account")
+        }
+
+        SafetyProfile.processOverride = .strict
+        if case .flagged = SemanticSafetyGate.tier1Probe(action: "open", argument: "Terminal", unleashed: false) {
+            passed += 1
+        } else {
+            check(false, "Strict still flags opening Terminal")
+        }
+
+        // 2. Downloadable Voice/STT platforms catalog & install specs
+        check(STTEngineKind.allCases == [.apple, .whisper, .parakeet, .moonshine], "Exposes all 4 on-device voice platforms")
+        check(!STTEngineKind.apple.isLocalServer && STTEngineKind.whisper.isLocalServer && STTEngineKind.parakeet.isLocalServer && STTEngineKind.moonshine.isLocalServer, "Distinguishes Apple Speech from local server STT platforms")
+        check(LocalSTTConfig.models(for: .whisper).count >= 3, "Whisper offers Base EN, Small Multi, and Large v3 Turbo")
+        check(LocalSTTConfig.models(for: .parakeet).contains(where: { $0.id == LocalSTTConfig.defaultParakeetModel }), "Parakeet TDT 0.6B v2 present in model catalog")
+        check(LocalSTTConfig.models(for: .moonshine).count >= 2, "Moonshine offers Base and Tiny ONNX models")
+
+        let wSpec = LocalSTTInstaller.installSpec(for: .whisper, modelID: LocalSTTConfig.defaultWhisperMLXModel)
+        check(wSpec.packages == ["mlx-whisper"] && wSpec.warmupPython.contains("mlx_whisper"), "Whisper install spec installs mlx-whisper and warms selected model")
+        let pSpec = LocalSTTInstaller.installSpec(for: .parakeet, modelID: LocalSTTConfig.defaultParakeetModel)
+        check(pSpec.packages == ["parakeet-mlx"] && pSpec.warmupPython.contains("parakeet_mlx"), "Parakeet install spec installs parakeet-mlx")
+        let mSpec = LocalSTTInstaller.installSpec(for: .moonshine, modelID: LocalSTTConfig.defaultMoonshineModel)
+        check(mSpec.packages.contains("useful-moonshine-onnx") && mSpec.warmupPython.contains("moonshine_onnx"), "Moonshine install spec installs useful-moonshine-onnx")
+
+        // 3. Long-session stability: 1-turn stuck-model escalation + ACP rollover handoff
+        check(ThinkingPolicy.escalationModel(for: .antigravity, currentModel: "gemini-helium-low") != nil, "Antigravity fast model resolves a stronger same-provider escalation model")
+        check(ThinkingPolicy.escalationModel(for: .openAI, currentModel: "gpt-5.4-mini") == "gpt-4.1", "OpenAI mini model escalates to gpt-4.1")
+        check(ThinkingPolicy.escalationModel(for: .gemini, currentModel: "gemini-2.5-flash") == "gemini-2.5-pro", "Gemini flash escalates to gemini-2.5-pro")
+        check(ThinkingPolicy.escalationModel(for: .claudeCode, currentModel: "haiku") == "sonnet", "Claude Haiku escalates to Sonnet")
+        check(ThinkingPolicy.escalationModel(for: .claudeCode, currentModel: "opus") == nil, "Top-tier Claude Opus does not needlessly escalate")
+
+        var esc = ModelEscalationTracker(maxEscalationsPerGoal: 2)
+        check(!esc.recordStuck(escalationModel: "gemini-4-neon-medium"), "1st stuck turn does not escalate yet")
+        check(esc.selectTurnModel(baseModel: "gemini-helium-low", escalationModel: "gemini-4-neon-medium") == ("gemini-helium-low", false), "Stays on fast base model after 1 stuck tick")
+        check(esc.recordStuck(escalationModel: "gemini-4-neon-medium"), "2nd consecutive stuck turn arms 1-turn recovery escalation")
+        check(esc.selectTurnModel(baseModel: "gemini-helium-low", escalationModel: "gemini-4-neon-medium") == ("gemini-4-neon-medium", true), "Consumes escalation for exactly 1 recovery turn")
+        check(esc.selectTurnModel(baseModel: "gemini-helium-low", escalationModel: "gemini-4-neon-medium") == ("gemini-helium-low", false), "Drops immediately back to fast default model on next turn")
+        esc.recordProgress()
+        check(esc.consecutiveStuck == 0 && !esc.escalateNextTurn, "Progress resets stuck streak cleanly")
+
+        let handoff = await ContinuousMemoryCompactor.buildSessionHandoffSummary(
+            originalTask: "Fill out the conference form in Safari",
+            priorHandoff: "Opened registration page",
+            recentActions: ["Typed name", "Selected ticket tier"],
+            totalRounds: 7,
+            maxChars: 1_200
+        )
+        check(handoff.contains("[SESSION MEMORY HANDOFF") && handoff.contains("Fill out the conference form") && handoff.contains("Selected ticket tier") && handoff.count <= 1_200, "Builds compact bounded ACP rollover memory handoff")
+        check(HarnessRuntime.acpPrecompactTriggerTurn == 7, "ACP pre-compaction triggers at turn 7 of 10")
+
+        // 4. Task Detour / Auto-Resume Stack
+        check(LiveSteeringClassifier.classify("wait, first open Notes") == .detour("open Notes"), "Classifies 'wait, first ...' as explicit detour")
+        check(LiveSteeringClassifier.classify("hold on, first check Slack") == .detour("check Slack"), "Classifies 'hold on, first ...' as explicit detour")
+        check(TaskAgendaStack.isDiscardPausedCommand("discard paused task"), "Recognizes spoken discard paused task command")
+
+        var agenda = TaskAgendaStack()
+        let riskyPush = agenda.push(PausedTaskItem(request: "delete account now", history: [], appBundleID: "com.apple.Safari", appName: "Safari", host: "example.com", actionsCompleted: 1, pausedAt: 100))
+        check(!riskyPush && agenda.isEmpty, "TaskAgendaStack refuses to stash destructive goals")
+
+        check(agenda.push(PausedTaskItem(request: "write email 1", history: ["opened Mail"], appBundleID: "com.apple.mail", appName: "Mail", host: "", actionsCompleted: 2, pausedAt: 100)), "Pushes task 1")
+        check(agenda.push(PausedTaskItem(request: "write email 2", history: [], appBundleID: "com.apple.mail", appName: "Mail", host: "", actionsCompleted: 1, pausedAt: 110)), "Pushes task 2")
+        check(agenda.push(PausedTaskItem(request: "write email 3", history: [], appBundleID: "com.apple.mail", appName: "Mail", host: "", actionsCompleted: 3, pausedAt: 120)), "Pushes task 3 and evicts oldest beyond maxDepth=2")
+        check(agenda.count == 2, "Enforces maxDepth = 2")
+        let popped = agenda.popFresh(now: 150)
+        check(popped?.request == "write email 3", "Pops most recent fresh task first (LIFO)")
+        let expired = agenda.popFresh(now: 250)
+        check(expired == nil && agenda.isEmpty, "Auto-drops tasks older than 90s TTL")
     }
 }

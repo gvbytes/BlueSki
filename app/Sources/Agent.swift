@@ -174,12 +174,13 @@ import SwiftUI
         ActionJournal.shared.beginTask(command:request, priorBundleID:target?.bundleIdentifier, priorAppName:name)
         TimeTravelUndoManager.shared.beginTask(priorBundleID:target?.bundleIdentifier, priorAppName:name)
         SpatialAnchorLedger.shared.reset()
-        var newGoal = Goal(request:request, previous:privateSession ? [] : conversationMemory.contextItems)
+        let noMemory = privateSession || isolatedSession
+        var newGoal = Goal(request:request, previous:noMemory ? [] : conversationMemory.contextItems)
         newGoal.enforceVisiblePassage = !unleashed
-        newGoal.taskContextBlock = privateSession ? "" : taskContext.promptBlock()
+        newGoal.taskContextBlock = noMemory ? "" : taskContext.promptBlock()
         newGoal.reflexApp = name
         newGoal.reflexHost = activeHost
-        newGoal.reflexEligible = !privateSession && !VisualIntent.copyPrompt(request) && !Planner.isPureQuestion(request) && !Planner.isLocateQuery(request) && !Command.isGenerativeWrite(request) && !Command.isContextDependent(request)
+        newGoal.reflexEligible = !noMemory && !VisualIntent.copyPrompt(request) && !Planner.isPureQuestion(request) && !Planner.isLocateQuery(request) && !Command.isGenerativeWrite(request) && !Command.isContextDependent(request)
         goal = newGoal
         if let launch, autoRun, executionMode == .drive {
             let token = generation
@@ -367,6 +368,11 @@ import SwiftUI
             }
         } else if !expanded {
             flashToast()
+        }
+        if !wasPausedQuestion && badge != .needsAttention && !taskAgendaStack.isEmpty {
+            if resumeNextAgendaTaskIfFresh() {
+                return
+            }
         }
         if quiet {toastTask?.cancel(); toastVisible = false; VoiceCues.shared.play(.done); resumeVoice()}
         else if let response {
@@ -695,7 +701,7 @@ import SwiftUI
                         }
                         state.round += 1
                         if !note.isEmpty {session.goal?.note = note}
-                        let batchSteps = Array(steps.prefix(6))
+                        let batchSteps = Array(steps.prefix(24))
                         let beforeView = state.view
                         var results:[String] = []
                         var changedScreen = false
@@ -854,7 +860,10 @@ import SwiftUI
                                 break
                             }
                             if idx + 1 < batchSteps.count {
-                                try? await Task.sleep(nanoseconds:18_000_000)
+                                let nextAction = batchSteps[idx + 1].action
+                                let clickToInput = (move.action == "click" || move.action == "click_xy" || move.action == "double_click_xy")
+                                    && (nextAction == "type" || nextAction == "key")
+                                try? await Task.sleep(nanoseconds: clickToInput ? 45_000_000 : 18_000_000)
                             }
                         }
 

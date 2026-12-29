@@ -79,7 +79,7 @@ flowchart LR
 - **Guide:** Answers questions and draws floating highlight boxes, circles, arrows, or labels over a window without clicking anything.
 - **Dry-run:** Shows the planned action so you can preview it without touching anything on screen.
 
-Turn on **Private Session** (lock icon in the bar) whenever you do not want Blueski saving local reflexes, recent context, or per-app notes. Turn on **Unleash** when you want full unrestricted access without confirmation popups or redaction blocks.
+Turn on **Private Session** (lock icon in the bar) whenever you do not want Blueski saving local reflexes, recent context, or per-app notes. Choose your **Safety Level** in Settings (**Balanced** default, **Strict**, or **Unleashed**) — Balanced stays out of your way on everyday shortcuts while still guarding password fields, payments, account deletion, `⌘Q`, and destructive shell commands.
 
 ## Supported brains
 
@@ -89,7 +89,7 @@ Turn on **Private Session** (lock icon in the bar) whenever you do not want Blue
 
 ## Voice, live tracking, and MCP
 
-- **Voice stays on your Mac by default:** Uses on-device Apple Speech. If you want local Whisper instead, you can set it up with `scripts/setup-stt.sh`. On Windows, Whisper runs on your PC by default.
+- **Downloadable on-device voice platforms:** Uses on-device **Apple Speech** out of the box, with one-click in-app downloads in **Settings → Voice** for **Local Whisper (MLX)** (Base EN, Small, Large v3 Turbo), **NVIDIA Parakeet TDT 0.6B v2 (MLX)**, and **Moonshine (ONNX)** (Base, Tiny) — all running locally with zero cloud audio transmission. On Windows, Whisper runs on your PC by default.
 - **Live Vision tracking:** For requests like tracking fingers or pinning a floating label onto your forehead in a camera window, the model only picks a short rule once and Apple Vision handles the ~15 fps loop locally on your Mac. Windows uses MediaPipe, also locally.
 - **15-tool Rust MCP server:** Bundled inside `Blueski.app` (`engine/src/main.rs`) so other MCP clients can inspect windows and run actions through the same permission and safety checks. See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 

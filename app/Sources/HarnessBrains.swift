@@ -392,7 +392,7 @@ enum CLILocator {
 
     static func defaultModel(for backend:Backend) -> String {
         switch backend {
-        case .antigravity:return "gemini-4-hydrogen-low"
+        case .antigravity:return "gemini-helium-low"
         case .claudeCode:return "sonnet"
         case .codexCLI:return "gpt-6.2-sol"
         case .gemini:return "gemini-2.5-flash"
@@ -405,7 +405,7 @@ enum CLILocator {
     static func presetModels(for backend:Backend) -> [String] {
         switch backend {
         case .antigravity:
-            return ["gemini-4-hydrogen-low","gemini-4-neon-low","gemini-4-carbon-low","claude-sonnet-5-5-low","claude-opus-5-5-low"]
+            return ["gemini-helium-low","gemini-4-hydrogen-low","gemini-4-neon-low","gemini-4-carbon-low","claude-sonnet-5-5-low","claude-opus-5-5-low"]
         case .claudeCode:
             return ["sonnet","haiku","opus","fable"]
         case .codexCLI:
@@ -613,7 +613,7 @@ enum CLILocator {
         let lower = raw.lowercased()
         if lower.contains("usage limit") || lower.contains("rate limit") || lower.contains("quota") {
             if lower.contains("switch to gemini") {
-                return "Third-party model quota reached in Antigravity. Switch to a Gemini model (e.g. gemini-4-hydrogen-low) in Settings."
+                return "Third-party model quota reached in Antigravity. Switch to a Gemini model (e.g. gemini-helium-low) in Settings."
             }
             return "Usage or rate limit reached for this CLI provider. Switch models or providers in Settings."
         }
@@ -645,12 +645,20 @@ final class HarnessRuntime: @unchecked Sendable {
     private var agyTurnCount = 0
     private var agyStreamCancelled = false
     private let agyStderr = StderrTail()
+    private struct ACPStandbySession {
+        let sessionID:String
+        let model:String
+        let thinkingLevel:ThinkingLevel
+        let systemPrompt:String
+    }
+
     private var agyACPProc:Process?
     private var agyACPIn:FileHandle?
     private var agyACPOut:FileHandle?
     private var agyACPBuffer = Data()
     private var agyACPModel = ""
     private var agyACPThinkingLevel:ThinkingLevel? = nil
+    private var agyACPSystemPrompt = ""
     private var agyACPSessionID = ""
     private var agyACPTurnCount = 0
     private var agyACPNextReqID = 1
@@ -658,7 +666,12 @@ final class HarnessRuntime: @unchecked Sendable {
     private var agyACPCancelledAt:Date?
     private var agyACPFailedUnavailable = false
     private var agyACPSupportsImage = true
+    private var agyACPSupportsSystemPromptAppend = false
     private var agyACPPrewarming = false
+    private var agyACPStandby:ACPStandbySession? = nil
+    private var agyACPStandbyWarming = false
+    private static let maxACPTurns = 10
+    static let acpPrecompactTriggerTurn = 7
     private let agyACPStderr = StderrTail()
     private var claudeProc:Process?
     private var claudeIn:FileHandle?
@@ -674,6 +687,7 @@ final class HarnessRuntime: @unchecked Sendable {
     private var activeProcess:Process?
 
     private let visionDir:URL
+    private let acpWorkDir:URL
 
     init(binaryResolver: ((Backend) -> String?)? = nil) {
         self.binaryResolver = binaryResolver ?? { CLILocator.binary(for: $0) }
@@ -681,10 +695,28 @@ final class HarnessRuntime: @unchecked Sendable {
         try? FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
         _ = chmod(dir.path, 0o700)
         self.visionDir = dir
+
+        let acpDir = FileManager.default.temporaryDirectory.appendingPathComponent("blueski-acp-cwd-\(getuid())", isDirectory:true)
+        try? FileManager.default.createDirectory(at:acpDir, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
+        _ = chmod(acpDir.path, 0o700)
+        self.acpWorkDir = acpDir
     }
 
     var isACPSessionWarm:Bool {
         lock.withLock { agyACPProc?.isRunning == true && !agyACPSessionID.isEmpty && agyACPTurnCount > 0 }
+    }
+
+    var acpTurnCount:Int {
+        lock.withLock { agyACPTurnCount }
+    }
+
+    /// Detach the current ACP task session so the next goal starts cleanly on a pre-warmed standby session (0 ms setup).
+    func startFreshACPTaskSession() {
+        lock.withLock {
+            agyACPSessionID = ""
+            agyACPTurnCount = 0
+            agyACPSystemPrompt = ""
+        }
     }
 
     func reset() {
@@ -699,9 +731,10 @@ final class HarnessRuntime: @unchecked Sendable {
         let acpIn = agyACPIn
         agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyThinkingLevel = nil; agyTurnCount = 0; agyStreamCancelled = false
         agyACPProc = nil; agyACPIn = nil; agyACPOut = nil; agyACPBuffer = Data()
-        agyACPModel = ""; agyACPThinkingLevel = nil; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPNextReqID = 1
+        agyACPModel = ""; agyACPThinkingLevel = nil; agyACPSystemPrompt = ""; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPNextReqID = 1
         agyACPActiveSessionID = nil; agyACPCancelledAt = nil; agyACPPrewarming = false
-        agyACPFailedUnavailable = false; agyACPSupportsImage = true
+        agyACPStandby = nil; agyACPStandbyWarming = false
+        agyACPFailedUnavailable = false; agyACPSupportsImage = true; agyACPSupportsSystemPromptAppend = false
         claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""; claudeThinkingLevel = .off
         claudeTurnCount = 0; claudeCancelRequested = false; claudeActiveProc = nil
         activeProcess = nil
@@ -714,7 +747,7 @@ final class HarnessRuntime: @unchecked Sendable {
     }
 
     /// Silently start the warm CLI worker ahead of time so the first user command has zero cold-start delay.
-    func prewarm(backend:Backend, model:String, preferences:String = "") {
+    func prewarm(backend:Backend, model:String, preferences:String = "", systemPrompt:String = "") {
         if backend == .codexCLI {
             CodexAppServer.shared.prewarm(model:model.isEmpty ? CLILocator.defaultModel(for:.codexCLI) : model,preferences:preferences)
             return
@@ -725,11 +758,13 @@ final class HarnessRuntime: @unchecked Sendable {
         let caps = CLICapabilities.resolve(executable:bin, backend:backend)
         DispatchQueue.global(qos:.utility).async {
             if backend == .antigravity {
+                let resolvedModel = ThinkingPolicy.antigravityModel(base:chosen, level:.off)
                 let useACP:Bool = caps.supportsACP && caps.supportsACPStdio && self.lock.withLock { !self.agyACPFailedUnavailable }
                 if useACP {
                     let alreadyPrewarming:Bool = self.lock.withLock {
                         if self.agyACPPrewarming {return true}
-                        if let p = self.agyACPProc, p.isRunning, !self.agyACPSessionID.isEmpty, self.agyACPModel == chosen {
+                        if let p = self.agyACPProc, p.isRunning, !self.agyACPSessionID.isEmpty,
+                           self.agyACPModel == resolvedModel, self.agyACPSystemPrompt == systemPrompt {
                             return true
                         }
                         self.agyACPPrewarming = true
@@ -741,9 +776,14 @@ final class HarnessRuntime: @unchecked Sendable {
                         self.lock.withLock { self.agyACPPrewarming = false }
                         self.acpRPCSemaphore.signal()
                     }
-                    _ = try? self.ensureACPSession(bin:bin, model:ThinkingPolicy.antigravityModel(base:chosen, level:.off), capabilities:caps, isolateNewSession:false, thinkingLevel:.off)
+                    if let setup = try? self.ensureACPSession(bin:bin, model:resolvedModel, capabilities:caps, systemPrompt:systemPrompt, isolateNewSession:false, thinkingLevel:.off) {
+                        self.lock.withLock {
+                            if self.agyACPProc === setup.proc { self.agyACPBuffer = setup.buffer }
+                        }
+                        self.warmStandbySessionLocked(proc:setup.proc, inH:setup.inHandle, outH:setup.outHandle, model:resolvedModel, thinkingLevel:.off, systemPrompt:systemPrompt, supportsSysAppend:setup.supportsSystemPromptAppend)
+                    }
                 } else {
-                    _ = try? self.ensureAgy(bin:bin, model:ThinkingPolicy.antigravityModel(base:chosen, level:.off), capabilities:caps, thinkingLevel:.off)
+                    _ = try? self.ensureAgy(bin:bin, model:resolvedModel, capabilities:caps, thinkingLevel:.off)
                 }
             } else if backend == .claudeCode {
                 _ = try? self.ensureClaude(bin:bin, model:chosen, capabilities:caps, thinkingLevel:.off)
@@ -758,7 +798,14 @@ final class HarnessRuntime: @unchecked Sendable {
         let acpProc = agyACPProc
         let acpIn = agyACPIn
         let sid = agyACPActiveSessionID
-        if sid != nil { agyACPCancelledAt = Date() }
+        if sid != nil {
+            agyACPCancelledAt = Date()
+            // Detach cancelled session immediately so next command pops standby in 0 ms.
+            if agyACPSessionID == sid {
+                agyACPSessionID = ""
+                agyACPTurnCount = 0
+            }
+        }
         activeProcess = nil
         lock.unlock()
         if let acpIn, let sid, !sid.isEmpty, acpProc?.isRunning == true {
@@ -805,13 +852,49 @@ final class HarnessRuntime: @unchecked Sendable {
         return ["sessionId":sessionID, "prompt":blocks]
     }
 
+    /// Build JSON-RPC `session/new` parameters, injecting `_meta.antigravity.systemPrompt.append` when supported.
+    static func agyACPSessionNewParams(cwd:String, systemPrompt:String, supportsSystemPromptAppend:Bool) -> [String:Any] {
+        var params:[String:Any] = ["cwd":cwd, "mcpServers":[]]
+        if supportsSystemPromptAppend && !systemPrompt.isEmpty {
+            params["_meta"] = [
+                "antigravity": [
+                    "systemPrompt": [
+                        "append": systemPrompt
+                    ]
+                ]
+            ]
+        }
+        return params
+    }
+
+    /// Build JSON-RPC response for server-initiated `session/request_permission`.
+    /// Prefers selecting the server's explicit `reject_once` option so the turn continues cleanly without running local tools.
+    static func agyACPPermissionResponse(id:Any, params:[String:Any]?) -> [String:Any] {
+        if let options = params?["options"] as? [[String:Any]],
+           let rejectOpt = options.first(where: { ($0["kind"] as? String) == "reject_once" }),
+           let optionId = rejectOpt["optionId"] as? String, !optionId.isEmpty {
+            return [
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": ["outcome": ["outcome": "selected", "optionId": optionId]]
+            ]
+        }
+        return [
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": ["outcome": ["outcome": "cancelled"]]
+        ]
+    }
+
     struct ACPStreamEvent {
         let delta: String?
+        let thoughtDelta: String?
         let finished: Bool
         let cancelled: Bool
         let error: String?
         let serverRequestID: Any?
         let serverMethod: String?
+        let serverParams: [String:Any]?
     }
 
     /// Parse one NDJSON message emitted by `agy acp` while awaiting `requestID`.
@@ -821,30 +904,35 @@ final class HarnessRuntime: @unchecked Sendable {
                let params = obj["params"] as? [String:Any],
                let sid = params["sessionId"] as? String, sid == expectedSessionID,
                let upd = params["update"] as? [String:Any],
-               upd["sessionUpdate"] as? String == "agent_message_chunk",
+               let kind = upd["sessionUpdate"] as? String,
                let content = upd["content"] as? [String:Any],
                let text = content["text"] as? String, !text.isEmpty {
-                return ACPStreamEvent(delta:text, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
+                if kind == "agent_message_chunk" {
+                    return ACPStreamEvent(delta:text, thoughtDelta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil, serverParams:nil)
+                }
+                if kind == "agent_thought_chunk" {
+                    return ACPStreamEvent(delta:nil, thoughtDelta:text, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil, serverParams:nil)
+                }
             }
             if let reqID = obj["id"] {
-                return ACPStreamEvent(delta:nil, finished:false, cancelled:false, error:nil, serverRequestID:reqID, serverMethod:method)
+                return ACPStreamEvent(delta:nil, thoughtDelta:nil, finished:false, cancelled:false, error:nil, serverRequestID:reqID, serverMethod:method, serverParams:obj["params"] as? [String:Any])
             }
-            return ACPStreamEvent(delta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
+            return ACPStreamEvent(delta:nil, thoughtDelta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil, serverParams:nil)
         }
         if let respID = obj["id"] as? Int, respID == requestID {
             if let err = obj["error"] as? [String:Any] {
                 let base = err["message"] as? String ?? "Antigravity ACP error."
                 let detail = (err["data"] as? [String:Any])?["details"] as? String
                 let combined = (detail?.isEmpty == false) ? "\(base) \(detail!)" : base
-                return ACPStreamEvent(delta:nil, finished:true, cancelled:false, error:CLILocator.friendlyCLIError(combined), serverRequestID:nil, serverMethod:nil)
+                return ACPStreamEvent(delta:nil, thoughtDelta:nil, finished:true, cancelled:false, error:CLILocator.friendlyCLIError(combined), serverRequestID:nil, serverMethod:nil, serverParams:nil)
             }
             let stopReason = (obj["result"] as? [String:Any])?["stopReason"] as? String
             if stopReason == "cancelled" {
-                return ACPStreamEvent(delta:nil, finished:true, cancelled:true, error:nil, serverRequestID:nil, serverMethod:nil)
+                return ACPStreamEvent(delta:nil, thoughtDelta:nil, finished:true, cancelled:true, error:nil, serverRequestID:nil, serverMethod:nil, serverParams:nil)
             }
-            return ACPStreamEvent(delta:nil, finished:true, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
+            return ACPStreamEvent(delta:nil, thoughtDelta:nil, finished:true, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil, serverParams:nil)
         }
-        return ACPStreamEvent(delta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
+        return ACPStreamEvent(delta:nil, thoughtDelta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil, serverParams:nil)
     }
 
     /// Build `agy` launch arguments cleanly, omitting `--effort` when the model slug already carries an effort tier
@@ -1111,7 +1199,9 @@ final class HarnessRuntime: @unchecked Sendable {
         actions:[String],
         image:CGImage?,
         lineDSL:Bool = false,
-        thinkingLevel:ThinkingLevel = .off
+        nativeJSON:Bool = false,
+        thinkingLevel:ThinkingLevel = .off,
+        onThought:(@Sendable (String) -> Void)? = nil
     ) throws -> (stream:AsyncThrowingStream<String, Error>, cancel:@Sendable () -> Void) {
         guard let bin = binaryResolver(.antigravity) else {
             throw ModelFailure(description:"Antigravity CLI (agy) not found.")
@@ -1148,10 +1238,12 @@ final class HarnessRuntime: @unchecked Sendable {
                         image:image,
                         isolateNewSession:false,
                         lineDSL:lineDSL,
+                        nativeJSON:nativeJSON,
                         thinkingLevel:thinkingLevel,
                         onSessionReady: { sid in
                             box.lock.withLock { box.acpSid = sid }
                         },
+                        onThought: onThought,
                         onDelta: { delta in
                             box.lock.withLock { box.emittedAny = true }
                             box.continuation.yield(delta)
@@ -1192,7 +1284,7 @@ final class HarnessRuntime: @unchecked Sendable {
                     context:context,
                     actions:actions,
                     image:image,
-                    requireImageRead:true,
+                    requireImageRead:image != nil,
                     lineDSL:lineDSL,
                     thinkingLevel:thinkingLevel
                 )
@@ -1241,13 +1333,9 @@ final class HarnessRuntime: @unchecked Sendable {
         ], via:inHandle)
     }
 
-    private func respondUnsupportedACPRequest(id:Any, method:String, via inHandle:FileHandle) {
+    private func respondUnsupportedACPRequest(id:Any, method:String, params:[String:Any]?, via inHandle:FileHandle) {
         if method == "session/request_permission" {
-            sendACPJSON([
-                "jsonrpc":"2.0",
-                "id":id,
-                "result":["outcome":["outcome":"cancelled"]]
-            ], via:inHandle)
+            sendACPJSON(Self.agyACPPermissionResponse(id:id, params:params), via:inHandle)
         } else {
             sendACPJSON([
                 "jsonrpc":"2.0",
@@ -1262,7 +1350,13 @@ final class HarnessRuntime: @unchecked Sendable {
         let inH = agyACPIn
         let proc = agyACPProc
         let matches = (agyACPActiveSessionID == sessionID)
-        if matches { agyACPCancelledAt = Date() }
+        if matches {
+            agyACPCancelledAt = Date()
+            if agyACPSessionID == sessionID {
+                agyACPSessionID = ""
+                agyACPTurnCount = 0
+            }
+        }
         lock.unlock()
         if matches, let inH, proc?.isRunning == true {
             sendACPCancel(sessionID:sessionID, via:inH)
@@ -1271,7 +1365,7 @@ final class HarnessRuntime: @unchecked Sendable {
 
     private func acpTimeout(for model:String) -> TimeInterval {
         let low = model.lowercased()
-        return (low.isEmpty || low.hasSuffix("-low")) ? 45 : 75
+        return (low.isEmpty || low.hasSuffix("-low")) ? 35 : 65
     }
 
     private func sendACPRequest(
@@ -1282,6 +1376,7 @@ final class HarnessRuntime: @unchecked Sendable {
         buffer:inout Data,
         expectedSessionID:String = "",
         timeout:TimeInterval = 30,
+        onThought:(@Sendable (String) -> Void)? = nil,
         onDelta:(@Sendable (String) -> Void)? = nil
     ) throws -> (result:[String:Any], collectedText:String) {
         let reqID:Int = lock.withLock {
@@ -1304,7 +1399,7 @@ final class HarnessRuntime: @unchecked Sendable {
         let hardDeadline = Date().addingTimeInterval(timeout)
         while true {
             let cancelCutoff:Date? = expectedSessionID.isEmpty ? nil : lock.withLock {
-                agyACPActiveSessionID == expectedSessionID ? agyACPCancelledAt?.addingTimeInterval(1.5) : nil
+                agyACPActiveSessionID == expectedSessionID ? agyACPCancelledAt?.addingTimeInterval(0.75) : nil
             }
             let effectiveDeadline = cancelCutoff.map { min(hardDeadline, $0) } ?? hardDeadline
             let remaining = effectiveDeadline.timeIntervalSinceNow
@@ -1312,7 +1407,7 @@ final class HarnessRuntime: @unchecked Sendable {
                 if cancelCutoff != nil { throw CancellationError() }
                 throw ModelFailure(description:"CLI model timed out waiting for a response.")
             }
-            let stepTimeout = min(0.5, max(0.05, remaining))
+            let stepTimeout = min(0.35, max(0.05, remaining))
             let obj:[String:Any]
             do {
                 obj = try Self.readJSONLine(from:outHandle, buffer:&buffer, timeout:stepTimeout)
@@ -1321,8 +1416,11 @@ final class HarnessRuntime: @unchecked Sendable {
             }
             let parsed = Self.parseACPStreamEvent(obj, requestID:reqID, expectedSessionID:expectedSessionID)
             if let srvID = parsed.serverRequestID, let srvMethod = parsed.serverMethod {
-                respondUnsupportedACPRequest(id:srvID, method:srvMethod, via:inHandle)
+                respondUnsupportedACPRequest(id:srvID, method:srvMethod, params:parsed.serverParams, via:inHandle)
                 continue
+            }
+            if let th = parsed.thoughtDelta {
+                onThought?(th)
             }
             if let d = parsed.delta {
                 chunks.append(d)
@@ -1346,20 +1444,180 @@ final class HarnessRuntime: @unchecked Sendable {
             guard target == nil || agyACPProc === target else {return nil}
             let p = agyACPProc
             agyACPProc = nil; agyACPIn = nil; agyACPOut = nil; agyACPBuffer = Data()
-            agyACPModel = ""; agyACPThinkingLevel = nil; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPActiveSessionID = nil; agyACPCancelledAt = nil
+            agyACPModel = ""; agyACPThinkingLevel = nil; agyACPSystemPrompt = ""; agyACPSessionID = ""; agyACPTurnCount = 0
+            agyACPActiveSessionID = nil; agyACPCancelledAt = nil
+            agyACPStandby = nil; agyACPStandbyWarming = false
+            agyACPSupportsSystemPromptAppend = false
             if activeProcess === p {activeProcess = nil}
             return p
         }
         if let old, old.isRunning {old.terminate()}
     }
 
+    /// Create and configure one ACP session (`session/new` + skip redundant `set_model`/`set_config_option` RPCs).
+    private func createConfiguredACPSession(
+        inHandle:FileHandle,
+        outHandle:FileHandle,
+        buffer:inout Data,
+        model:String,
+        thinkingLevel:ThinkingLevel,
+        systemPrompt:String,
+        supportsSystemPromptAppend:Bool
+    ) throws -> String {
+        let newParams = Self.agyACPSessionNewParams(
+            cwd:acpWorkDir.path,
+            systemPrompt:systemPrompt,
+            supportsSystemPromptAppend:supportsSystemPromptAppend
+        )
+        let created = try sendACPRequest(
+            method:"session/new",
+            params:newParams,
+            inHandle:inHandle,
+            outHandle:outHandle,
+            buffer:&buffer,
+            timeout:25
+        ).result
+        guard let sid = created["sessionId"] as? String, !sid.isEmpty else {
+            throw ModelFailure(description:"Antigravity ACP returned an empty session id.")
+        }
+
+        let currentModel = (created["models"] as? [String:Any])?["currentModelId"] as? String ?? ""
+        if !model.isEmpty && currentModel != model {
+            _ = try? sendACPRequest(
+                method:"session/set_model",
+                params:["sessionId":sid, "modelId":model],
+                inHandle:inHandle,
+                outHandle:outHandle,
+                buffer:&buffer,
+                timeout:15
+            )
+        }
+
+        let configOpts = created["configOptions"] as? [[String:Any]] ?? []
+        func currentConfigValue(_ id:String) -> String {
+            configOpts.first(where: { ($0["id"] as? String) == id || ($0["category"] as? String) == id })?["currentValue"] as? String ?? ""
+        }
+
+        let desiredThought = ThinkingPolicy.agyACPThoughtLevel(level:thinkingLevel)
+        if currentConfigValue("thought_level").caseInsensitiveCompare(desiredThought) != .orderedSame {
+            _ = try? sendACPRequest(
+                method:"session/set_config_option",
+                params:["sessionId":sid, "configId":"thought_level", "value":desiredThought],
+                inHandle:inHandle,
+                outHandle:outHandle,
+                buffer:&buffer,
+                timeout:15
+            )
+        }
+        let desiredMode = ThinkingPolicy.agyACPMode(level:thinkingLevel)
+        if currentConfigValue("mode").caseInsensitiveCompare(desiredMode) != .orderedSame {
+            _ = try? sendACPRequest(
+                method:"session/set_config_option",
+                params:["sessionId":sid, "configId":"mode", "value":desiredMode],
+                inHandle:inHandle,
+                outHandle:outHandle,
+                buffer:&buffer,
+                timeout:15
+            )
+        }
+        return sid
+    }
+
+    /// Pre-create a standby ACP session while caller ALREADY holds `acpRPCSemaphore`.
+    private func warmStandbySessionLocked(
+        proc:Process,
+        inH:FileHandle,
+        outH:FileHandle,
+        model:String,
+        thinkingLevel:ThinkingLevel,
+        systemPrompt:String,
+        supportsSysAppend:Bool
+    ) {
+        let alreadyReady:Bool = lock.withLock {
+            guard agyACPProc === proc, proc.isRunning else { return true }
+            if let st = agyACPStandby,
+               st.model == model,
+               st.thinkingLevel == thinkingLevel,
+               (!supportsSysAppend || st.systemPrompt == systemPrompt) {
+                return true
+            }
+            return false
+        }
+        if alreadyReady { return }
+        var buf:Data = lock.withLock {
+            let b = agyACPBuffer
+            agyACPBuffer = Data()
+            return b
+        }
+        defer {
+            lock.withLock {
+                if agyACPProc === proc { agyACPBuffer = buf }
+            }
+        }
+        if let sid = try? createConfiguredACPSession(
+            inHandle:inH,
+            outHandle:outH,
+            buffer:&buf,
+            model:model,
+            thinkingLevel:thinkingLevel,
+            systemPrompt:systemPrompt,
+            supportsSystemPromptAppend:supportsSysAppend
+        ) {
+            lock.withLock {
+                if agyACPProc === proc {
+                    agyACPStandby = ACPStandbySession(
+                        sessionID:sid,
+                        model:model,
+                        thinkingLevel:thinkingLevel,
+                        systemPrompt:systemPrompt
+                    )
+                }
+            }
+        }
+    }
+
+    /// Schedule background standby session warm-up without ever blocking the active turn.
+    private func scheduleACPStandbyWarm(model:String, thinkingLevel:ThinkingLevel, systemPrompt:String) {
+        let shouldStart:Bool = lock.withLock {
+            guard let p = agyACPProc, p.isRunning, !agyACPStandbyWarming else { return false }
+            let sysAppend = agyACPSupportsSystemPromptAppend
+            if let st = agyACPStandby,
+               st.model == model,
+               st.thinkingLevel == thinkingLevel,
+               (!sysAppend || st.systemPrompt == systemPrompt) {
+                return false
+            }
+            agyACPStandbyWarming = true
+            return true
+        }
+        guard shouldStart else { return }
+        DispatchQueue.global(qos:.utility).async { [self] in
+            defer { self.lock.withLock { self.agyACPStandbyWarming = false } }
+            guard self.acpRPCSemaphore.wait(timeout:.now() + 0.05) == .success else { return }
+            defer { self.acpRPCSemaphore.signal() }
+            let state:(Process, FileHandle, FileHandle, Bool)? = self.lock.withLock {
+                guard let p = self.agyACPProc, p.isRunning, let i = self.agyACPIn, let o = self.agyACPOut else { return nil }
+                return (p, i, o, self.agyACPSupportsSystemPromptAppend)
+            }
+            guard let (p, i, o, sysAppend) = state else { return }
+            self.warmStandbySessionLocked(proc:p, inH:i, outH:o, model:model, thinkingLevel:thinkingLevel, systemPrompt:systemPrompt, supportsSysAppend:sysAppend)
+        }
+    }
+
     /// Ensure an initialized `agy acp` stdio process and a configured session exist (caller MUST hold `acpRPCSemaphore`).
-    private func ensureACPSession(bin:String, model:String, capabilities:CLICapabilities?, isolateNewSession:Bool, thinkingLevel:ThinkingLevel = .off) throws -> (proc:Process, inHandle:FileHandle, outHandle:FileHandle, sessionID:String, turnNum:Int, buffer:Data, supportsImage:Bool) {
-        let existing:(Process, FileHandle, FileHandle, String, Int, Data, Bool)? = lock.withLock {
+    private func ensureACPSession(
+        bin:String,
+        model:String,
+        capabilities:CLICapabilities?,
+        systemPrompt:String = "",
+        isolateNewSession:Bool,
+        thinkingLevel:ThinkingLevel = .off
+    ) throws -> (proc:Process, inHandle:FileHandle, outHandle:FileHandle, sessionID:String, turnNum:Int, buffer:Data, supportsImage:Bool, supportsSystemPromptAppend:Bool) {
+        let existing:(Process, FileHandle, FileHandle, String, Int, Data, Bool, Bool)? = lock.withLock {
             guard let p = agyACPProc, p.isRunning, let inH = agyACPIn, let outH = agyACPOut else {return nil}
             let buf = agyACPBuffer
             agyACPBuffer = Data()
-            return (p, inH, outH, agyACPSessionID, agyACPTurnCount, buf, agyACPSupportsImage)
+            return (p, inH, outH, agyACPSessionID, agyACPTurnCount, buf, agyACPSupportsImage, agyACPSupportsSystemPromptAppend)
         }
 
         let proc:Process
@@ -1369,13 +1627,14 @@ final class HarnessRuntime: @unchecked Sendable {
         var currentSID:String
         var currentTurn:Int
         var supportsImage:Bool
+        var supportsSystemPromptAppend:Bool
 
         if let existing {
-            (proc, inH, outH, currentSID, currentTurn, localBuf, supportsImage) = existing
+            (proc, inH, outH, currentSID, currentTurn, localBuf, supportsImage, supportsSystemPromptAppend) = existing
         } else {
             let p = Process()
             p.executableURL = URL(fileURLWithPath:bin)
-            p.currentDirectoryURL = visionDir
+            p.currentDirectoryURL = acpWorkDir
             p.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
             p.arguments = Self.agyACPArguments(capabilities:capabilities)
             let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
@@ -1399,26 +1658,47 @@ final class HarnessRuntime: @unchecked Sendable {
                 agyACPOut = rH
                 agyACPBuffer = Data()
                 agyACPModel = ""
+                agyACPSystemPrompt = ""
                 agyACPSessionID = ""
                 agyACPTurnCount = 0
                 agyACPNextReqID = 1
                 agyACPSupportsImage = true
+                agyACPSupportsSystemPromptAppend = false
+                agyACPStandby = nil
             }
             do {
                 let initRes = try sendACPRequest(
                     method:"initialize",
                     params:[
                         "protocolVersion":1,
-                        "clientCapabilities":[:],
-                        "clientInfo":["name":"blueski","version":"2.7"]
+                        "clientCapabilities":["fs":["readTextFile":false, "writeTextFile":false]],
+                        "clientInfo":["name":"blueski","version":"2.8"]
                     ],
                     inHandle:wH,
                     outHandle:rH,
                     buffer:&initBuf,
                     timeout:15
                 ).result
-                supportsImage = ((initRes["agentCapabilities"] as? [String:Any])?["promptCapabilities"] as? [String:Any])?["image"] as? Bool ?? false
-                lock.withLock { agyACPSupportsImage = supportsImage }
+                let agentCaps = initRes["agentCapabilities"] as? [String:Any]
+                supportsImage = (agentCaps?["promptCapabilities"] as? [String:Any])?["image"] as? Bool ?? false
+                let metaAgy = (agentCaps?["_meta"] as? [String:Any])?["antigravity"] as? [String:Any]
+                supportsSystemPromptAppend = (metaAgy?["systemPrompt"] as? [String:Any])?["append"] as? Bool ?? false
+                // Explicitly authenticate when the server advertises `oauth-personal` (zero impact on minimal mocks).
+                if let authMethods = initRes["authMethods"] as? [[String:Any]],
+                   authMethods.contains(where: { ($0["id"] as? String) == "oauth-personal" }) {
+                    _ = try? sendACPRequest(
+                        method:"authenticate",
+                        params:["methodId":"oauth-personal"],
+                        inHandle:wH,
+                        outHandle:rH,
+                        buffer:&initBuf,
+                        timeout:12
+                    )
+                }
+                lock.withLock {
+                    agyACPSupportsImage = supportsImage
+                    agyACPSupportsSystemPromptAppend = supportsSystemPromptAppend
+                }
             } catch let err as ACPUnavailableError {
                 closeACP(ifMatches:p)
                 throw err
@@ -1430,51 +1710,45 @@ final class HarnessRuntime: @unchecked Sendable {
             currentSID = ""; currentTurn = 0
         }
 
-        let needsNewMainSession = !isolateNewSession && (currentSID.isEmpty || lock.withLock { agyACPModel != model })
+        let effectiveSysPrompt = supportsSystemPromptAppend ? systemPrompt : ""
+        let needsNewMainSession = !isolateNewSession && (
+            currentSID.isEmpty
+            || lock.withLock { agyACPModel != model || (supportsSystemPromptAppend && agyACPSystemPrompt != effectiveSysPrompt) }
+        )
         if isolateNewSession || needsNewMainSession {
             do {
-                let created = try sendACPRequest(
-                    method:"session/new",
-                    params:["cwd":visionDir.path, "mcpServers":[]],
-                    inHandle:inH,
-                    outHandle:outH,
-                    buffer:&localBuf,
-                    timeout:25
-                ).result
-                guard let sid = created["sessionId"] as? String, !sid.isEmpty else {
-                    throw ModelFailure(description:"Antigravity ACP returned an empty session id.")
+                let poppedStandby:String? = !isolateNewSession ? lock.withLock {
+                    guard let st = agyACPStandby,
+                          st.model == model,
+                          st.thinkingLevel == thinkingLevel,
+                          (!supportsSystemPromptAppend || st.systemPrompt == effectiveSysPrompt) else {
+                        return nil
+                    }
+                    agyACPStandby = nil
+                    return st.sessionID
+                } : nil
+
+                let sid:String
+                if let readySID = poppedStandby {
+                    sid = readySID
+                } else {
+                    sid = try createConfiguredACPSession(
+                        inHandle:inH,
+                        outHandle:outH,
+                        buffer:&localBuf,
+                        model:model,
+                        thinkingLevel:thinkingLevel,
+                        systemPrompt:effectiveSysPrompt,
+                        supportsSystemPromptAppend:supportsSystemPromptAppend
+                    )
                 }
-                _ = try? sendACPRequest(
-                    method:"session/set_model",
-                    params:["sessionId":sid, "modelId":model],
-                    inHandle:inH,
-                    outHandle:outH,
-                    buffer:&localBuf,
-                    timeout:15
-                )
-                let desiredThought = ThinkingPolicy.agyACPThoughtLevel(level:thinkingLevel)
-                _ = try? sendACPRequest(
-                    method:"session/set_config_option",
-                    params:["sessionId":sid, "configId":"thought_level", "value":desiredThought],
-                    inHandle:inH,
-                    outHandle:outH,
-                    buffer:&localBuf,
-                    timeout:15
-                )
-                _ = try? sendACPRequest(
-                    method:"session/set_config_option",
-                    params:["sessionId":sid, "configId":"mode", "value":ThinkingPolicy.agyACPMode(level:thinkingLevel)],
-                    inHandle:inH,
-                    outHandle:outH,
-                    buffer:&localBuf,
-                    timeout:15
-                )
                 if isolateNewSession {
-                    return (proc, inH, outH, sid, 0, localBuf, supportsImage)
+                    return (proc, inH, outH, sid, 0, localBuf, supportsImage, supportsSystemPromptAppend)
                 }
                 lock.withLock {
                     agyACPModel = model
                     agyACPThinkingLevel = thinkingLevel
+                    agyACPSystemPrompt = effectiveSysPrompt
                     agyACPSessionID = sid
                     agyACPTurnCount = 0
                 }
@@ -1506,7 +1780,7 @@ final class HarnessRuntime: @unchecked Sendable {
             lock.withLock { agyACPThinkingLevel = thinkingLevel }
         }
 
-        return (proc, inH, outH, currentSID, currentTurn, localBuf, supportsImage)
+        return (proc, inH, outH, currentSID, currentTurn, localBuf, supportsImage, supportsSystemPromptAppend)
     }
 
     private func askAntigravityACP(
@@ -1519,11 +1793,13 @@ final class HarnessRuntime: @unchecked Sendable {
         image:CGImage?,
         isolateNewSession:Bool,
         lineDSL:Bool = false,
+        nativeJSON:Bool = false,
         thinkingLevel:ThinkingLevel = .off,
         onSessionReady:(@Sendable (String) -> Void)? = nil,
+        onThought:(@Sendable (String) -> Void)? = nil,
         onDelta:(@Sendable (String) -> Void)?
     ) async throws -> String {
-        let jpegQuality:CGFloat = lineDSL ? 0.62 : 0.70
+        let jpegQuality:CGFloat = (lineDSL || nativeJSON) ? 0.62 : 0.70
         let jpegData:Data? = image.flatMap { WindowReader.jpegData($0, quality:jpegQuality) }
         if image != nil && jpegData == nil {
             throw ModelFailure(description:"Could not encode window image for Antigravity.")
@@ -1551,6 +1827,8 @@ final class HarnessRuntime: @unchecked Sendable {
                     var startedProc:Process?
                     var localBuf = Data()
                     var didUpdateBuf = false
+                    var standbySystemPrompt = ""
+                    var shouldScheduleStandby = false
                     defer {
                         self.lock.withLock {
                             if let p = startedProc, self.agyACPProc === p {
@@ -1560,13 +1838,24 @@ final class HarnessRuntime: @unchecked Sendable {
                             self.agyACPActiveSessionID = nil
                             self.agyACPCancelledAt = nil
                         }
+                        if shouldScheduleStandby {
+                            self.scheduleACPStandbyWarm(model:model, thinkingLevel:thinkingLevel, systemPrompt:standbySystemPrompt)
+                        }
                     }
 
                     do {
-                        let setup = try self.ensureACPSession(bin:bin, model:model, capabilities:capabilities, isolateNewSession:isolateNewSession, thinkingLevel:thinkingLevel)
+                        let setup = try self.ensureACPSession(
+                            bin:bin,
+                            model:model,
+                            capabilities:capabilities,
+                            systemPrompt:system,
+                            isolateNewSession:isolateNewSession,
+                            thinkingLevel:thinkingLevel
+                        )
                         startedProc = setup.proc
                         localBuf = setup.buffer
                         didUpdateBuf = true
+                        standbySystemPrompt = setup.supportsSystemPromptAppend ? system : ""
                         if jpegData != nil && !setup.supportsImage {
                             // Respect ACP promptCapabilities: never send disallowed image blocks.
                             throw ACPImageUnsupportedError()
@@ -1583,30 +1872,35 @@ final class HarnessRuntime: @unchecked Sendable {
                             if !isolateNewSession { self.agyACPTurnCount += 1 }
                         }
 
-                        let visionPrompt:String
-                        if lineDSL {
-                            visionPrompt = jpegData != nil
+                        let fullPrompt:String
+                        if nativeJSON {
+                            let imgNote = jpegData != nil
+                                ? "Live screenshot attached (0..1000 coords, grid & cyan [ID] badges when shown). "
+                                : ""
+                            if turnNum == 0 && !setup.supportsSystemPromptAppend {
+                                fullPrompt = system + "\n" + imgNote + context
+                            } else {
+                                fullPrompt = imgNote + context
+                            }
+                        } else if lineDSL {
+                            let visionPrompt = jpegData != nil
                                 ? "\nThe live window frame is attached directly in this message (`image/jpeg`, 0..1000 grid + cyan numbered control badges [N] when shown). Do NOT call any tools or read_file. Inspect the attached frame and Numbered controls carefully, and reply IMMEDIATELY using short command lines (`move X,Y`, `click`, `click <ID>`, `click_xy X,Y`, `type ...`, `key ...`, `scroll ...`, `done ...`)."
                                 : "\nDo NOT call any tools or read any files. Use the provided Numbered controls and context to reply immediately with short command lines."
-                        } else if jpegData != nil {
-                            visionPrompt = "\nThe current visual image is attached directly in this message (window screenshots include 0..1000 grid lines and cyan numbered badges when annotated). Do NOT call any tools or read_file. Inspect the attached image alongside Active URL, Numbered controls, and Visible screen text @(x,y), and reply IMMEDIATELY with ONLY the raw JSON object."
-                        } else {
-                            visionPrompt = "\nDo NOT call any tools or read any files. Use the provided Active URL, Numbered controls, and Visible screen text @(x,y) coordinates to reply immediately with ONLY the raw JSON object."
-                        }
-
-                        let fullPrompt:String
-                        if lineDSL {
                             if turnNum == 0 {
-                                fullPrompt = system + visionPrompt + "\n" + context
+                                fullPrompt = (setup.supportsSystemPromptAppend ? "" : system) + visionPrompt + "\n" + context
                             } else {
                                 let deltaVision = jpegData != nil ? "Updated live frame attached. Reply immediately with short command lines." : "No new image. Reply immediately with short command lines."
                                 fullPrompt = deltaVision + "\n" + context
                             }
                         } else {
+                            let visionPrompt = jpegData != nil
+                                ? "\nThe current visual image is attached directly in this message (window screenshots include 0..1000 grid lines and cyan numbered badges when annotated). Do NOT call any tools or read_file. Inspect the attached image alongside Active URL, Numbered controls, and Visible screen text @(x,y), and reply IMMEDIATELY with ONLY the raw JSON object."
+                                : "\nDo NOT call any tools or read any files. Use the provided Active URL, Numbered controls, and Visible screen text @(x,y) coordinates to reply immediately with ONLY the raw JSON object."
                             let formatPrompt = turnNum == 0
                                 ? "Mac agent. No tools or file reads. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
                                 : "\(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
-                            fullPrompt = system + "\nDo not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an attached image is unreadable, report that limitation.\n" + formatPrompt
+                            let sysPrefix = (turnNum == 0 && !setup.supportsSystemPromptAppend) ? (system + "\n") : ""
+                            fullPrompt = sysPrefix + "Do not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an attached image is unreadable, report that limitation.\n" + formatPrompt
                         }
 
                         let params = Self.agyACPPromptParams(
@@ -1623,13 +1917,14 @@ final class HarnessRuntime: @unchecked Sendable {
                             buffer:&localBuf,
                             expectedSessionID:sid,
                             timeout:self.acpTimeout(for:model),
+                            onThought:onThought,
                             onDelta:onDelta
                         )
 
                         if !isolateNewSession {
                             let shouldRotate:Bool = self.lock.withLock {
                                 guard self.agyACPProc === setup.proc else {return false}
-                                return self.agyACPTurnCount >= 4
+                                return self.agyACPTurnCount >= Self.maxACPTurns
                             }
                             if shouldRotate {
                                 self.lock.withLock {
@@ -1637,6 +1932,7 @@ final class HarnessRuntime: @unchecked Sendable {
                                     self.agyACPTurnCount = 0
                                 }
                             }
+                            shouldScheduleStandby = true
                         }
 
                         cont.resume(returning:reply)
@@ -1647,14 +1943,16 @@ final class HarnessRuntime: @unchecked Sendable {
                         didUpdateBuf = false
                         cont.resume(throwing:err)
                     } catch is CancellationError {
-                        // If the server acknowledged stopReason="cancelled" cleanly, keep the warm ACP process alive.
+                        // Keep the warm ACP process alive unless cancel itself wedged; standby warms cleanly for next turn.
                         let timedOutCancel = self.lock.withLock {
                             guard let at = self.agyACPCancelledAt else { return false }
-                            return Date().timeIntervalSince(at) >= 1.4
+                            return Date().timeIntervalSince(at) >= 0.72
                         }
                         if timedOutCancel, let p = startedProc {
                             self.closeACP(ifMatches:p)
                             didUpdateBuf = false
+                        } else {
+                            shouldScheduleStandby = !isolateNewSession
                         }
                         cont.resume(throwing:CancellationError())
                     } catch {

@@ -182,10 +182,11 @@ struct InputTarget: @unchecked Sendable {
         if !unleashed && isSecure(field) {throw InputFailure.secure}
         let role:String = attr(field,"AXRole") ?? ""
         let roleDesc:String = (attr(field,"AXRoleDescription") as String? ?? "").lowercased()
-        let allowedRole = ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role)
+        let allowedRole = ["AXTextField","AXTextArea","AXComboBox","AXSearchField","AXDateField","AXDateTimeArea","AXIncrementor"].contains(role)
             || (allowWebArea && ["AXWebArea","AXGroup","AXStaticText","AXScrollArea","AXGenericElement","AXUnknown"].contains(role))
             || attr(field,"AXEditable") as Bool? == true
             || roleDesc.contains("text") || roleDesc.contains("search") || roleDesc.contains("edit") || roleDesc.contains("document")
+            || roleDesc.contains("date") || roleDesc.contains("time") || roleDesc.contains("stepper")
         guard allowedRole else {throw InputFailure.unsupported}
         return field
     }
@@ -426,6 +427,11 @@ struct InputTarget: @unchecked Sendable {
                 return "Focused "+control.label+"."
             }
         }
+        if ["AXDateField","AXDateTimeArea"].contains(role) {
+            let leftSegment = CGPoint(x: rect.minX + min(18, rect.width * 0.12), y: rect.midY)
+            try click(leftSegment)
+            return "Focused first segment of "+control.label+"."
+        }
         let result = AXUIElementPerformAction(control.item,"AXPress" as CFString)
         if result == .success {return "Pressed "+control.label+"."}
         guard result == .actionUnsupported || result == .notImplemented else {throw InputFailure.uncertain}
@@ -438,6 +444,31 @@ struct InputTarget: @unchecked Sendable {
         let el = try editable(allowWebArea:allowWebArea)
         var writable:DarwinBoolean = false
         let role:String = attr(el,"AXRole") ?? ""
+        let roleDesc:String = (attr(el,"AXRoleDescription") as String? ?? "").lowercased()
+        let isSegmentedTemporal = ["AXDateField","AXDateTimeArea","AXIncrementor"].contains(role)
+            || roleDesc.contains("date") || roleDesc.contains("time") || roleDesc.contains("stepper")
+        if isSegmentedTemporal {
+            var takeover = InputGuard()
+            for ch in value {
+                if ch == "\r" {continue}
+                try Task.checkCancellation()
+                try await takeover.awaitTakeoverOrSettle()
+                let evs:[CGEvent]
+                if ch == "\t" {
+                    evs = try Events.keys(code:48, flags:[])
+                } else if ch == "\n" {
+                    evs = try Events.keys(code:36, flags:[])
+                } else {
+                    evs = try Events.character(ch)
+                }
+                for ev in evs {
+                    if background {ev.postToPid(pid)} else {ev.post(tap:.cghidEventTap)}
+                }
+                takeover.noteOwnKeyboard()
+                try await Task.sleep(nanoseconds:18_000_000)
+            }
+            return "Typed structured value."
+        }
         if role != "AXWebArea", !value.contains(where:{$0.isNewline || $0 == "\t"}), value.count <= 48,
            AXUIElementIsAttributeSettable(el,"AXSelectedText" as CFString,&writable) == .success && writable.boolValue {
             let beforeVal:String? = attr(el,"AXValue")
@@ -456,6 +487,30 @@ struct InputTarget: @unchecked Sendable {
         }
         _ = try await postStreamingText(value, useShiftReturn:useShiftReturn)
         return "Typed text."
+    }
+
+    /// Instant clipboard paste (`⌘V`) with automatic restore of the user's prior plain-text clipboard.
+    @MainActor
+    func paste(_ value:String, allowWebArea:Bool = false) async throws -> String {
+        try validate(fieldRequired:true)
+        _ = try editable(allowWebArea:allowWebArea)
+        let pb = NSPasteboard.general
+        let savedText = pb.string(forType:.string)
+        pb.clearContents()
+        pb.setString(value, forType:.string)
+        let countAfterWrite = pb.changeCount
+        let events = try Events.keys(code:9, flags:.maskCommand) // V = 9
+        for ev in events {
+            if background { ev.postToPid(pid) } else { ev.post(tap:.cghidEventTap) }
+        }
+        try? await Task.sleep(nanoseconds:45_000_000)
+        if pb.changeCount == countAfterWrite {
+            pb.clearContents()
+            if let savedText {
+                pb.setString(savedText, forType:.string)
+            }
+        }
+        return "Pasted text."
     }
 
     /// Monitored chunked typing that pauses cleanly on speech onset and reports exact partial characters

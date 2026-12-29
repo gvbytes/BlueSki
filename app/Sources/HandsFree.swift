@@ -3,19 +3,20 @@ import Foundation
 
 @MainActor extension Session {
     // Check the actual foreground app both before capture and before returning pixels.
-    // Fails closed on missing Accessibility, unknown focused element, secure fields, excluded bundles,
-    // password managers, and sensitive titles — while allowing normal untitled/canvas windows.
+    // Protects private sessions, excluded bundles, password managers, and secure fields,
+    // while allowing normal windows even when no specific text field currently holds AX focus.
     func canShareWindow(_ app:NSRunningApplication) -> Bool {
         guard app.isActive, app.processIdentifier == target?.processIdentifier,
               !privateSession, !WindowReader.excluded(app.bundleIdentifier), AXIsProcessTrusted() else {return false}
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.08)
-        guard let field:AXUIElement = attr(root,"AXFocusedUIElement"),
-              let role:String = attr(field,"AXRole"), !role.isEmpty,
-              let window:AXUIElement = attr(root,"AXFocusedWindow") else {return false}
-        let title:String = attr(window,"AXTitle") ?? ""
+        let field:AXUIElement? = attr(root,"AXFocusedUIElement")
+        let role:String = field.flatMap { attr($0,"AXRole") as String? } ?? "AXWindow"
+        let subrole:String = field.flatMap { attr($0,"AXSubrole") as String? } ?? ""
+        let window:AXUIElement? = attr(root,"AXFocusedWindow")
+        let title:String = window.flatMap { attr($0,"AXTitle") as String? } ?? ""
         return LiveVisionPrivacy.evaluate(privateSession:privateSession, accessibilityTrusted:true,
-            focusedElementKnown:true, focusedRole:role, focusedSubrole:attr(field,"AXSubrole") ?? "",
+            focusedElementKnown:true, focusedRole:role, focusedSubrole:subrole,
             bundleID:app.bundleIdentifier, appName:app.localizedName ?? name, windowTitle:title, unleashed:unleashed).allowed
     }
 
@@ -38,7 +39,7 @@ import Foundation
         pushToTalkActive = false
         voice.manualEndOfSpeech = false
         if provider.usesLiveMultimodal && Self.nativeRealtimeVoice && !privateSession {
-            if !Self.liveMediaConsentAccepted && !unleashed {
+            if !Self.liveMediaConsentAccepted && SafetyProfile.selected() == .strict {
                 let backendName = provider.backend.rawValue
                 let modelName = provider.effectiveModel
                 help = false

@@ -20,11 +20,29 @@ struct Control: @unchecked Sendable {
     let normY:Int
     let normBox:CGRect
     let inWebArea:Bool
-    init(item:AXUIElement, label:String, frame:CGRect, windowBounds:CGRect? = nil, inWebArea:Bool = false) {
+    let shortRole:String
+    let valuePreview:String
+    let stateTags:[String]
+    let overlayLayer:String?
+    init(
+        item:AXUIElement,
+        label:String,
+        frame:CGRect,
+        windowBounds:CGRect? = nil,
+        inWebArea:Bool = false,
+        shortRole:String = "",
+        valuePreview:String = "",
+        stateTags:[String] = [],
+        overlayLayer:String? = nil
+    ) {
         self.item = item
         self.label = label
         self.frame = frame
         self.inWebArea = inWebArea
+        self.shortRole = shortRole
+        self.valuePreview = valuePreview
+        self.stateTags = stateTags
+        self.overlayLayer = overlayLayer
         if let b = windowBounds, b.width > 0, b.height > 0 {
             self.normX = min(1000, max(0, Int(((frame.midX - b.minX) / b.width * 1000.0).rounded())))
             self.normY = min(1000, max(0, Int(((frame.midY - b.minY) / b.height * 1000.0).rounded())))
@@ -39,115 +57,436 @@ struct Control: @unchecked Sendable {
             self.normBox = CGRect(x:490, y:490, width:20, height:20)
         }
     }
+
+    /// Format a compact, information-dense control line with overlay layer, role, current value, state, and coords.
+    func compactLine(index:Int, transform:(String) -> String = { $0 }) -> String {
+        let cleanLabel = transform(label)
+        var parts:[String] = ["[\(index)]"]
+        if let layer = overlayLayer, !layer.isEmpty {
+            parts.append("[\(layer)]")
+        }
+        if !shortRole.isEmpty {
+            parts.append(shortRole)
+        }
+        parts.append("\"\(cleanLabel)\"")
+        if !valuePreview.isEmpty {
+            let cleanVal = transform(valuePreview)
+            parts.append("val=\"\(cleanVal)\"")
+        }
+        if !stateTags.isEmpty {
+            parts.append(stateTags.joined(separator:","))
+        }
+        parts.append("@(\(normX),\(normY))")
+        return parts.joined(separator:" ")
+    }
 }
+
+private final class AXWakeTracker: @unchecked Sendable {
+    static let shared = AXWakeTracker()
+    private let lock = NSLock()
+    private var wokenPIDs = Set<pid_t>()
+
+    func wakeIfNeeded(_ root:AXUIElement) {
+        var pid:pid_t = 0
+        guard AXUIElementGetPid(root, &pid) == .success, pid > 0 else { return }
+        let firstVisit:Bool = lock.withLock {
+            if wokenPIDs.count > 128 { wokenPIDs.removeAll() }
+            return wokenPIDs.insert(pid).inserted
+        }
+        guard firstVisit else { return }
+        _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+}
+
+enum DesktopInventory {
+    /// List visible non-system desktop windows (`"App — Title"`) so the planner knows what apps are already open.
+    static func openWindows(maxCount:Int = 8) -> [String] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ignoredOwners:Set<String> = [
+            "Window Server","Dock","ControlCenter","Wallpaper","Notification Center",
+            "Screenshot","MenuBarAgent","Spotlight","SystemUIServer"
+        ]
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] else {
+            return []
+        }
+        var results:[String] = []
+        var seen = Set<String>()
+        for w in list {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+                  let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+                  let alpha = w[kCGWindowAlpha as String] as? Double, alpha > 0.05,
+                  let owner = w[kCGWindowOwnerName as String] as? String, !owner.isEmpty,
+                  !ignoredOwners.contains(owner),
+                  let bDict = w[kCGWindowBounds as String] as? [String:CGFloat],
+                  (bDict["Width"] ?? 0) >= 120, (bDict["Height"] ?? 0) >= 80 else { continue }
+            let rawTitle = (w[kCGWindowName as String] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+            let entry:String
+            if rawTitle.isEmpty || rawTitle.caseInsensitiveCompare(owner) == .orderedSame {
+                entry = String(owner.prefix(36))
+            } else {
+                entry = "\(owner.prefix(24)) — \(rawTitle.prefix(40))"
+            }
+            let key = entry.lowercased()
+            if seen.insert(key).inserted {
+                results.append(entry)
+                if results.count >= maxCount { break }
+            }
+        }
+        return results
+    }
+}
+
 func labelOf(_ el:AXUIElement) -> String? {
     for k in ["AXTitle","AXDescription","AXHelp","AXPlaceholderValue","AXValue","AXIdentifier"] {
         if k == "AXValue" {
             let role:String = attr(el,"AXRole") ?? ""
-            if ["AXTextField","AXTextArea","AXSearchField","AXComboBox","AXStaticText"].contains(role) {continue}
+            if ["AXTextField","AXTextArea","AXSearchField","AXComboBox","AXStaticText","AXDateField"].contains(role) {continue}
         }
         if let value:String = attr(el,k) {
             let trimmed = value.trimmingCharacters(in:.whitespacesAndNewlines)
             if !trimmed.isEmpty {return String(trimmed.prefix(76))}
         }
     }
+    // Standard macOS Accessibility label linkage (used by Safari/WebKit <label> and native AppKit forms).
+    if let titleEl:AXUIElement = attr(el,"AXTitleUIElement") {
+        for k in ["AXValue","AXTitle","AXDescription"] {
+            if let value:String = attr(titleEl,k) {
+                let trimmed = value.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !trimmed.isEmpty {return String(trimmed.prefix(76))}
+            }
+        }
+    }
     return nil
 }
 
-/// Ask Chromium / Electron apps to expose full webpage / DOM accessibility trees.
+/// Dynamically enable full Accessibility trees (Chromium, Electron, WebKit, AppKit) per PID without hardcoded app lists.
 func enableEnhancedAccessibility(_ root:AXUIElement, bundleID:String?) {
-    let bid = (bundleID ?? "").lowercased()
-    let targets = [
-        "com.google.chrome","com.brave.browser","company.thebrowser.browser",
-        "com.microsoft.edgemac","com.vivaldi.vivaldi","com.operasoftware.opera",
-        "com.microsoft.vscode","com.tinyspeck.slackmacgap","com.hnc.discord",
-        "notion.id","com.spotify.client","com.linear","md.obsidian"
-    ]
-    if targets.contains(bid) || bid.contains("electron") || bid.contains("chromium") || bid.contains("chrome") {
-        _ = AXUIElementSetAttributeValue(root,"AXEnhancedUserInterface" as CFString,kCFBooleanTrue)
-    }
+    _ = bundleID
+    AXWakeTracker.shared.wakeIfNeeded(root)
 }
 
 private let interactiveRoles:Set<String> = [
     "AXButton","AXCheckBox","AXRadioButton","AXLink","AXPopUpButton",
     "AXMenuButton","AXDisclosureTriangle","AXSwitch","AXMenuItem",
-    "AXTab","AXTextField","AXTextArea","AXComboBox","AXSearchField"
+    "AXTab","AXTextField","AXTextArea","AXComboBox","AXSearchField",
+    "AXDateField","AXDateTimeArea","AXIncrementor","AXSlider","AXColorWell"
 ]
+
+private func shortRoleName(role:String, subrole:String) -> String {
+    if subrole == "AXTabButton" { return "tab" }
+    if subrole == "AXSwitch" || subrole == "AXToggle" { return "chk" }
+    switch role {
+    case "AXButton","AXMenuButton","AXDisclosureTriangle","AXColorWell": return "btn"
+    case "AXTextField","AXTextArea","AXSearchField": return "edit"
+    case "AXComboBox","AXPopUpButton": return "combo"
+    case "AXLink": return "link"
+    case "AXCheckBox","AXSwitch": return "chk"
+    case "AXRadioButton": return "rad"
+    case "AXTab": return "tab"
+    case "AXMenuItem","AXMenuBarItem","AXMenu": return "menu"
+    case "AXDateField","AXDateTimeArea": return "date"
+    case "AXSlider","AXIncrementor": return "slider"
+    case "AXRow","AXCell": return "item"
+    case "AXGroup","AXImage","AXGenericElement": return "btn"
+    default: return "ctrl"
+    }
+}
+
+private func axHasPressAction(_ el:AXUIElement) -> Bool {
+    var namesRef:CFArray?
+    guard AXUIElementCopyActionNames(el, &namesRef) == .success,
+          let names = namesRef as? [String] else { return false }
+    return names.contains("AXPress")
+}
+
+private func firstChildText(_ el:AXUIElement, depth:Int = 2) -> String? {
+    guard let kids:[AXUIElement] = attr(el, "AXChildren") else { return nil }
+    for kid in kids.prefix(6) {
+        let role:String = attr(kid, "AXRole") ?? ""
+        if role == "AXStaticText" || role == "AXTextField" {
+            if let v:String = attr(kid, "AXValue") {
+                let t = v.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !t.isEmpty { return String(t.prefix(72)) }
+            }
+        } else if role == "AXImage" || role == "AXHeading" {
+            for k in ["AXTitle","AXDescription"] {
+                if let v:String = attr(kid, k) {
+                    let t = v.trimmingCharacters(in:.whitespacesAndNewlines)
+                    if !t.isEmpty { return String(t.prefix(72)) }
+                }
+            }
+        }
+        if depth > 0, let nested = firstChildText(kid, depth:depth - 1) {
+            return nested
+        }
+    }
+    return nil
+}
+
+private struct RawAXSnapshot {
+    let role:String
+    let subrole:String
+    let title:String
+    let desc:String
+    let valueStr:String
+    let valueNum:Double?
+    let rect:CGRect?
+    let enabled:Bool
+    let focused:Bool
+    let hidden:Bool
+    let selected:Bool?
+    let expanded:Bool?
+    let help:String
+
+    static func read(_ el:AXUIElement, attrNames:CFArray) -> RawAXSnapshot? {
+        var valuesRef:CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, attrNames, [], &valuesRef)
+        guard err == .success, let arr = valuesRef as? [AnyObject], arr.count >= 13 else { return nil }
+
+        func str(_ i:Int) -> String {
+            guard let s = arr[i] as? String else { return "" }
+            return s.trimmingCharacters(in:.whitespacesAndNewlines)
+        }
+        func boolVal(_ i:Int) -> Bool? {
+            if let b = arr[i] as? Bool { return b }
+            if let n = arr[i] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+            return nil
+        }
+        func numVal(_ i:Int) -> Double? {
+            if let n = arr[i] as? NSNumber { return n.doubleValue }
+            return nil
+        }
+        func pointVal(_ i:Int) -> CGPoint? {
+            let obj = arr[i]
+            guard CFGetTypeID(obj) == AXValueGetTypeID() else { return nil }
+            let axv = obj as! AXValue
+            guard AXValueGetType(axv) == .cgPoint else { return nil }
+            var pt = CGPoint.zero
+            return AXValueGetValue(axv, .cgPoint, &pt) ? pt : nil
+        }
+        func sizeVal(_ i:Int) -> CGSize? {
+            let obj = arr[i]
+            guard CFGetTypeID(obj) == AXValueGetTypeID() else { return nil }
+            let axv = obj as! AXValue
+            guard AXValueGetType(axv) == .cgSize else { return nil }
+            var sz = CGSize.zero
+            return AXValueGetValue(axv, .cgSize, &sz) ? sz : nil
+        }
+
+        let rect:CGRect? = {
+            guard let p = pointVal(5), let s = sizeVal(6), s.width >= 2, s.height >= 2 else { return nil }
+            return CGRect(origin:p, size:s)
+        }()
+        return RawAXSnapshot(
+            role:str(0),
+            subrole:str(1),
+            title:str(2),
+            desc:str(3),
+            valueStr:str(4),
+            valueNum:numVal(4),
+            rect:rect,
+            enabled:boolVal(7) ?? true,
+            focused:boolVal(8) ?? false,
+            hidden:boolVal(9) ?? false,
+            selected:boolVal(10),
+            expanded:boolVal(11),
+            help:str(12)
+        )
+    }
+}
+
+private func axChildrenFast(_ el:AXUIElement, role:String, cap:Int) -> [AXUIElement] {
+    if role == "AXTable" || role == "AXOutline" {
+        if let rows:[AXUIElement] = attr(el, "AXVisibleRows"), !rows.isEmpty {
+            return Array(rows.prefix(cap))
+        }
+    } else if role == "AXList" || role == "AXGrid" {
+        if let vis:[AXUIElement] = attr(el, "AXVisibleChildren"), !vis.isEmpty {
+            return Array(vis.prefix(cap))
+        }
+    }
+    if let kids:[AXUIElement] = attr(el, "AXChildren"), !kids.isEmpty {
+        return Array(kids.prefix(cap))
+    }
+    return []
+}
 
 func scan(_ window:AXUIElement) -> [Control] {
     guard let bounds = frameOf(window) else {return []}
+    let batchAttrNames:CFArray = [
+        "AXRole","AXSubrole","AXTitle","AXDescription","AXValue",
+        "AXPosition","AXSize","AXEnabled","AXFocused","AXHidden",
+        "AXSelected","AXExpanded","AXHelp"
+    ] as CFArray
+
+    var overlayFound:[Control] = []
     var chromeFound:[Control] = []
     var webFound:[Control] = []
     var seen = Set<String>()
-    var queue:[(AXUIElement, Bool)] = [(window, false)]
-    var webQueue:[AXUIElement] = []
+    var queue:[(AXUIElement, Bool, String?)] = [(window, false, nil)]
+    var webQueue:[(AXUIElement, String?)] = []
     var cursor = 0
     var visited = 0
-    let maxNodes = 900
-    let maxChrome = 20
-    let maxWeb = 45
-    let maxTotal = 60
-    let deadline = Date().addingTimeInterval(0.35)
+    let maxNodes = 2400
+    let maxChrome = 28
+    let maxWeb = 75
+    let maxTotal = 90
+    let deadline = Date().addingTimeInterval(0.70)
 
-    func record(_ el:AXUIElement, role:String, inWeb:Bool) {
-        guard interactiveRoles.contains(role),
-              let rect = frameOf(el),
-              bounds.contains(CGPoint(x:rect.midX,y:rect.midY)),
-              let name = labelOf(el) ?? (role == "AXSearchField" ? "Search" : nil),
-              attr(el,"AXEnabled") as Bool? != false else {return}
-        let control = Control(item:el,label:name,frame:rect,windowBounds:bounds,inWebArea:inWeb)
-        let dedupKey = "\(name.lowercased())|\(control.normX/12)|\(control.normY/12)"
-        guard seen.insert(dedupKey).inserted else {return}
-        if inWeb {
-            if webFound.count < maxWeb {webFound.append(control)}
-        } else {
-            if chromeFound.count < maxChrome {chromeFound.append(control)}
-        }
-    }
-
-    // Pass 1: Walk window chrome & locate any AXWebArea roots immediately.
-    while !Task.isCancelled && cursor < queue.count && visited < 420 && Date() < deadline {
-        let (el, inWeb) = queue[cursor]; cursor += 1; visited += 1
-        let role:String = attr(el,"AXRole") ?? ""
-        if (attr(el,"AXSubrole") as String?) == "AXSecureTextField" || role == "AXSecureTextField" || (attr(el,"AXHidden") as Bool? == true) {continue}
-        if role == "AXWebArea" {
-            webQueue.append(el)
-            continue
-        }
-        record(el, role:role, inWeb:inWeb)
-        if !inWeb && chromeFound.count >= maxChrome && !webQueue.isEmpty {continue}
-        if queue.count < 420 {
-            let kids:[AXUIElement] = attr(el,"AXChildren") ?? []
-            for kid in kids.prefix(420 - queue.count) {
-                queue.append((kid, inWeb))
+    func resolveName(el:AXUIElement, raw:RawAXSnapshot) -> String? {
+        if !raw.title.isEmpty { return String(raw.title.prefix(76)) }
+        if !raw.desc.isEmpty { return String(raw.desc.prefix(76)) }
+        if !raw.help.isEmpty { return String(raw.help.prefix(76)) }
+        if ["AXTextField","AXTextArea","AXSearchField","AXComboBox","AXDateField","AXDateTimeArea"].contains(raw.role) {
+            if let ph:String = attr(el, "AXPlaceholderValue") {
+                let t = ph.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !t.isEmpty { return String(t.prefix(76)) }
             }
+            if let titleEl:AXUIElement = attr(el, "AXTitleUIElement") {
+                for k in ["AXValue","AXTitle","AXDescription"] {
+                    if let v:String = attr(titleEl, k) {
+                        let t = v.trimmingCharacters(in:.whitespacesAndNewlines)
+                        if !t.isEmpty { return String(t.prefix(76)) }
+                    }
+                }
+            }
+            if raw.role == "AXSearchField" { return "Search" }
+            if raw.role == "AXDateField" || raw.role == "AXDateTimeArea" { return "Date" }
+            return nil
         }
+        if !raw.valueStr.isEmpty && raw.role != "AXStaticText" {
+            return String(raw.valueStr.prefix(76))
+        }
+        if let childText = firstChildText(el, depth:2) {
+            return childText
+        }
+        return nil
     }
 
-    // Pass 2: Prioritize scanning visible in-viewport webpage DOM controls inside AXWebArea.
-    var wCursor = 0
-    while !Task.isCancelled && wCursor < webQueue.count && visited < maxNodes && webFound.count < maxWeb && Date() < deadline {
-        let el = webQueue[wCursor]; wCursor += 1; visited += 1
-        let role:String = attr(el,"AXRole") ?? ""
-        if (attr(el,"AXSubrole") as String?) == "AXSecureTextField" || role == "AXSecureTextField" || (attr(el,"AXHidden") as Bool? == true) {continue}
-        record(el, role:role, inWeb:true)
-        if webQueue.count < (maxNodes - cursor) {
-            let kids:[AXUIElement] = attr(el,"AXChildren") ?? []
-            if !kids.isEmpty {
-                let remaining = max(0, (maxNodes - cursor) - webQueue.count)
-                for kid in kids.prefix(remaining) {
-                    webQueue.append(kid)
+    @discardableResult
+    func record(_ el:AXUIElement, raw:RawAXSnapshot, inWeb:Bool, layer:String?) -> Bool {
+        let isStandardInteractive = interactiveRoles.contains(raw.role) || raw.subrole == "AXTabButton"
+        let isClickableWebCustom = inWeb
+            && (raw.role == "AXGroup" || raw.role == "AXImage" || raw.role == "AXGenericElement")
+            && (!raw.title.isEmpty || !raw.desc.isEmpty)
+            && axHasPressAction(el)
+        guard isStandardInteractive || isClickableWebCustom,
+              let rect = raw.rect,
+              layer == "Menu" || bounds.intersects(rect),
+              raw.enabled,
+              let name = resolveName(el:el, raw:raw) else { return false }
+
+        let sRole = shortRoleName(role:raw.role, subrole:raw.subrole)
+        var valPreview = ""
+        if ["edit","combo","date"].contains(sRole), !raw.valueStr.isEmpty, raw.valueStr != name {
+            valPreview = String(raw.valueStr.prefix(40))
+        } else if sRole == "slider", let n = raw.valueNum {
+            valPreview = n.rounded() == n ? String(Int(n)) : String(format:"%.2f", n)
+        }
+        var states:[String] = []
+        if raw.focused { states.append("focused") }
+        if sRole == "chk" {
+            states.append((raw.valueNum ?? 0) >= 1.0 ? "checked" : "unchecked")
+        }
+        let tabOrRadOn = (sRole == "rad" || sRole == "tab") && ((raw.valueNum ?? 0) >= 1.0)
+        if raw.selected == true || tabOrRadOn { states.append("selected") }
+        if let exp = raw.expanded { states.append(exp ? "expanded" : "collapsed") }
+
+        let effLayer:String? = layer ?? (raw.role == "AXMenuItem" ? "Menu" : nil)
+        let control = Control(
+            item:el,
+            label:name,
+            frame:rect,
+            windowBounds:bounds,
+            inWebArea:inWeb,
+            shortRole:sRole,
+            valuePreview:valPreview,
+            stateTags:states,
+            overlayLayer:effLayer
+        )
+        let dedupKey = "\(effLayer ?? "")|\(sRole)|\(name.lowercased())|\(control.normX/10)|\(control.normY/10)"
+        guard seen.insert(dedupKey).inserted else { return true }
+        if effLayer != nil {
+            if overlayFound.count < 32 { overlayFound.append(control) }
+        } else if inWeb {
+            if webFound.count < maxWeb { webFound.append(control) }
+        } else {
+            if chromeFound.count < maxChrome { chromeFound.append(control) }
+        }
+        return true
+    }
+
+    // Pass 0: Inspect any currently open application menu bar menus FIRST (overlay priority).
+    var winPID:pid_t = 0
+    if AXUIElementGetPid(window, &winPID) == .success, winPID > 0 {
+        let appEl = AXUIElementCreateApplication(winPID)
+        if let bar:AXUIElement = attr(appEl, "AXMenuBar"),
+           let barItems:[AXUIElement] = attr(bar, "AXChildren") {
+            for item in barItems.dropFirst().prefix(20) {
+                guard Date() < deadline else { break }
+                if (attr(item, "AXSelected") as Bool?) == true {
+                    queue.insert((item, false, "Menu"), at:0)
                 }
             }
         }
     }
 
-    // Combine webpage controls first when present so web app UI (e.g. Reddit chat, Gmail) is front and center.
-    if !webFound.isEmpty {
-        let combined = webFound + chromeFound
-        return Array(combined.prefix(maxTotal))
+    // Pass 1: Walk open menus, dialogs/sheets, and window chrome; locate any AXWebArea roots immediately.
+    while !Task.isCancelled && cursor < queue.count && visited < 850 && Date() < deadline {
+        let (el, inWeb, curLayer) = queue[cursor]; cursor += 1; visited += 1
+        guard let raw = RawAXSnapshot.read(el, attrNames:batchAttrNames) else { continue }
+        if raw.subrole == "AXSecureTextField" || raw.role == "AXSecureTextField" || raw.hidden { continue }
+        if raw.role == "AXWebArea" {
+            webQueue.append((el, curLayer))
+            continue
+        }
+        let nextLayer:String? = {
+            if curLayer != nil { return curLayer }
+            if raw.role == "AXMenu" { return "Menu" }
+            if raw.role == "AXSheet" { return "Sheet" }
+            if raw.role == "AXPopover" { return "Popover" }
+            if raw.subrole == "AXDialog" || raw.subrole == "AXSystemDialog" { return "Dialog" }
+            return nil
+        }()
+        let recorded = record(el, raw:raw, inWeb:inWeb, layer:nextLayer)
+        // Leaf prune: labelled native buttons/links/edits/tabs don't need redundant child walks.
+        let isLeaf = ["AXStaticText","AXImage","AXSlider","AXScrollBar","AXTextField","AXTextArea","AXSearchField"].contains(raw.role)
+            || (recorded && ["AXButton","AXLink","AXCheckBox","AXRadioButton","AXTab","AXMenuItem"].contains(raw.role))
+        if isLeaf { continue }
+        if !inWeb && nextLayer == nil && chromeFound.count >= maxChrome && !webQueue.isEmpty { continue }
+        let room = 850 - queue.count
+        if room > 0 {
+            for kid in axChildrenFast(el, role:raw.role, cap:min(room, 180)) {
+                queue.append((kid, inWeb, nextLayer))
+            }
+        }
     }
-    return Array(chromeFound.prefix(maxTotal))
+
+    // Pass 2: Deep batched scan of visible in-viewport webpage DOM controls inside AXWebArea.
+    var wCursor = 0
+    while !Task.isCancelled && wCursor < webQueue.count && visited < maxNodes && webFound.count < maxWeb && Date() < deadline {
+        let (el, curLayer) = webQueue[wCursor]; wCursor += 1; visited += 1
+        guard let raw = RawAXSnapshot.read(el, attrNames:batchAttrNames) else { continue }
+        if raw.subrole == "AXSecureTextField" || raw.role == "AXSecureTextField" || raw.hidden { continue }
+        // Skip off-screen web subtrees early when rect is completely outside window viewport.
+        if let rect = raw.rect, curLayer == nil, !bounds.intersects(rect) { continue }
+        let nextLayer:String? = curLayer ?? (raw.role == "AXMenu" ? "Menu" : (raw.subrole == "AXDialog" ? "Dialog" : nil))
+        let recorded = record(el, raw:raw, inWeb:true, layer:nextLayer)
+        let isLeaf = ["AXStaticText","AXImage","AXSlider","AXScrollBar","AXTextField","AXTextArea","AXSearchField"].contains(raw.role)
+            || (recorded && ["AXButton","AXLink","AXCheckBox","AXRadioButton","AXTab"].contains(raw.role))
+        if isLeaf { continue }
+        let remaining = max(0, (maxNodes - cursor) - webQueue.count)
+        if remaining > 0 {
+            for kid in axChildrenFast(el, role:raw.role, cap:min(remaining, 220)) {
+                webQueue.append((kid, nextLayer))
+            }
+        }
+    }
+
+    // Emit overlay layers (Menus/Popovers/Sheets/Dialogs) FIRST, then webpage controls, then window chrome.
+    let combined = overlayFound + webFound + chromeFound
+    return Array(combined.prefix(maxTotal))
 }
 
 /// Ultra-fast (<25 ms typical) early-exit AX search: returns immediately on first exact match.

@@ -226,34 +226,101 @@ enum ActionDecision: Equatable {
     case deny(String)
 }
 
+/// User-configurable safety profile:
+/// - `.balanced` (default): stays out of the way for everyday shortcuts, tabs, editing, and app launches,
+///   while still guarding password fields, destructive shell commands, force-quit, payments, and account deletion.
+/// - `.strict`: confirms unknown shortcuts, close-tab/delete chords, and terminal launches.
+/// - `.unleashed`: full unrestricted automation with zero confirmation prompts.
+enum SafetyProfile: String, CaseIterable, Identifiable, Sendable {
+    case balanced = "Balanced"
+    case strict = "Strict"
+    case unleashed = "Unleashed"
+
+    var id: String { rawValue }
+    static let defaultsKey = "safetyProfile"
+
+    private static let overrideLock = NSLock()
+    private static var _processOverride: SafetyProfile? = nil
+    static var processOverride: SafetyProfile? {
+        get { overrideLock.withLock { _processOverride } }
+        set { overrideLock.withLock { _processOverride = newValue } }
+    }
+
+    static func selected(defaults: UserDefaults = .standard) -> SafetyProfile {
+        if let override = processOverride { return override }
+        if SafetyGuard.isUnleashed(defaults: defaults) { return .unleashed }
+        if let raw = defaults.string(forKey: defaultsKey), let prof = SafetyProfile(rawValue: raw) {
+            return prof
+        }
+        return .balanced
+    }
+
+    static func setSelected(_ profile: SafetyProfile, defaults: UserDefaults = .standard) {
+        defaults.set(profile.rawValue, forKey: defaultsKey)
+        defaults.set(profile == .unleashed, forKey: SafetyGuard.unleashKey)
+    }
+
+    var summary: String {
+        switch self {
+        case .balanced:
+            return "Smooth everyday control. Only pauses on payments, account deletion, password fields, or destructive shell commands."
+        case .strict:
+            return "Extra confirmations for close-tab/delete shortcuts, unknown app chords, and opening Terminal."
+        case .unleashed:
+            return "Zero confirmation popups or blocks — full autonomous desktop control."
+        }
+    }
+}
+
 enum SafetyGuard {
     static let unleashKey = "unleashMode"
 
-    static func isUnleashed(defaults:UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey:unleashKey)
+    private static let unleashOverrideLock = NSLock()
+    private static var _processUnleashOverride: Bool? = nil
+    static var processUnleashOverride: Bool? {
+        get { unleashOverrideLock.withLock { _processUnleashOverride } }
+        set { unleashOverrideLock.withLock { _processUnleashOverride = newValue } }
     }
 
-    private static let riskyTerms = [
-        "buy now","place order","submit order","checkout","check out","pay now","submit payment",
+    static func isUnleashed(defaults:UserDefaults = .standard) -> Bool {
+        if let override = processUnleashOverride { return override }
+        return defaults.bool(forKey:unleashKey)
+    }
+
+    private static let criticalRiskyTerms = [
+        "buy now","place order","submit order","pay now","submit payment",
         "complete purchase","confirm purchase","confirm payment","authorize payment","confirm order",
         "send money","transfer funds","approve transfer","wire transfer","wire money",
         "delete account","close account","permanently delete","delete permanently","remove permanently",
-        "delete forever","erase all","factory reset","format disk","uninstall","remove account",
-        "deactivate account","empty trash","cancel subscription","reset all","sign out","log out"
+        "delete forever","erase all","factory reset","format disk","remove account","deactivate account"
+    ]
+    private static let extraStrictRiskyTerms = [
+        "checkout","check out","uninstall","empty trash","cancel subscription","reset all","sign out","log out"
     ]
     private static let riskyURLTokens = [
         "/checkout","/pay/","/payment","/billing/confirm","/order/confirm",
         "/delete-account","/delete_account","/close-account","/transfer/confirm","/wire-transfer"
     ]
-    // Parsing a chord only establishes its syntax. Unknown app bindings require review.
-    static func shortcutDecision(_ chord:Shortcut, unleashed:Bool = isUnleashed()) -> ActionDecision {
-        if unleashed {return .allow}
+
+    static func shortcutDecision(
+        _ chord:Shortcut,
+        unleashed:Bool = isUnleashed(),
+        profile:SafetyProfile? = nil
+    ) -> ActionDecision {
+        let activeProfile = unleashed ? .unleashed : (profile ?? SafetyProfile.selected())
+        if activeProfile == .unleashed { return .allow }
         let mods = chord.modifiers
         let cmd = mods.contains("cmd")
         let key = chord.key
+        // Always guard app-quit / force-quit chords in Balanced & Strict modes.
         if cmd && (key == "q" || (key == "escape" && mods.contains("alt"))) {
             return .deny("Blueski blocks shortcuts that quit apps, force quit or change the login session.")
         }
+        // In Balanced mode (default), allow normal editing, tab/window management, and app shortcuts without nag popups.
+        if activeProfile == .balanced {
+            return .allow
+        }
+        // Strict mode confirms send-message, close-window/delete, and unknown custom chords.
         if (key == "enter" && !mods.isEmpty) || (cmd && key == "d" && mods.contains("shift")) {
             return .confirm("This shortcut may send a message")
         }
@@ -272,12 +339,16 @@ enum SafetyGuard {
         pattern:#"(?i)(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|curl[^|]*\|\s*(?:ba|z)?sh|wget[^|]*\|\s*(?:ba|z)?sh|\bdiskutil\s+erase|\bcsrutil\s+disable)"#
     )
 
-    static func isRiskyLabel(_ label:String, unleashed:Bool = isUnleashed()) -> Bool {
-        if unleashed {return false}
+    static func isRiskyLabel(_ label:String, unleashed:Bool = isUnleashed(), profile:SafetyProfile? = nil) -> Bool {
+        let activeProfile = unleashed ? .unleashed : (profile ?? SafetyProfile.selected())
+        if activeProfile == .unleashed { return false }
         let q = label.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
         guard !q.isEmpty else {return false}
-        if riskyTerms.contains(where:{q.contains($0)}) {return true}
-        let exact = ["pay","purchase","buy","checkout","erase","permanently delete","sign out","log out"]
+        if criticalRiskyTerms.contains(where:{q.contains($0)}) {return true}
+        if activeProfile == .strict && extraStrictRiskyTerms.contains(where:{q.contains($0)}) {return true}
+        let exact = activeProfile == .strict
+            ? ["pay","purchase","buy","checkout","erase","permanently delete","sign out","log out"]
+            : ["pay","purchase","buy","erase","permanently delete"]
         return exact.contains(q)
     }
 
@@ -287,9 +358,9 @@ enum SafetyGuard {
         return riskyURLTokens.contains(where:{pathAndQuery.contains($0)})
     }
 
-    static func isRiskyShortcut(_ shortcut:Shortcut, unleashed:Bool = isUnleashed()) -> Bool {
+    static func isRiskyShortcut(_ shortcut:Shortcut, unleashed:Bool = isUnleashed(), profile:SafetyProfile? = nil) -> Bool {
         if unleashed {return false}
-        return shortcutDecision(shortcut, unleashed:false) != .allow
+        return shortcutDecision(shortcut, unleashed:false, profile:profile) != .allow
     }
 
     /// Undo shell obfuscation (e.g. `s\udo`, `${IFS}`, `$IFS`) before evaluating deny rules.
@@ -333,9 +404,11 @@ enum SafetyGuard {
         shortcut:Shortcut? = nil,
         typedText:String? = nil,
         isSecureField:Bool = false,
-        unleashed:Bool = isUnleashed()
+        unleashed:Bool = isUnleashed(),
+        profile:SafetyProfile? = nil
     ) -> ActionDecision {
-        if unleashed {return .allow}
+        let activeProfile = unleashed ? .unleashed : (profile ?? SafetyProfile.selected())
+        if activeProfile == .unleashed {return .allow}
         if isSecureField {
             return .deny("Blueski won’t interact with a password or secure field.")
         }
@@ -343,21 +416,21 @@ enum SafetyGuard {
             if isDangerousShellText(typedText) {
                 return .deny("Blocked potentially destructive shell command.")
             }
-            if leavesFieldThenActivates(typedText) {
+            if activeProfile == .strict && leavesFieldThenActivates(typedText) {
                 return .confirm("Typed text moves focus out of the field and activates a button")
             }
         }
         if let shortcut {
-            let decision = shortcutDecision(shortcut, unleashed:false)
+            let decision = shortcutDecision(shortcut, unleashed:false, profile:activeProfile)
             if decision != .allow {return decision}
         }
         if let url, isRiskyURL(url, unleashed:false) {
             return .confirm("Sensitive URL (\(url.host ?? url.absoluteString))")
         }
-        if let label, isRiskyLabel(label, unleashed:false) {
+        if let label, isRiskyLabel(label, unleashed:false, profile:activeProfile) {
             return .confirm("Sensitive action · “\(label)”")
         }
-        if let riskyNear = nearbyTexts.first(where:{isRiskyLabel($0, unleashed:false)}) {
+        if let riskyNear = nearbyTexts.first(where:{isRiskyLabel($0, unleashed:false, profile:activeProfile)}) {
             return .confirm("Sensitive target at pointer · “\(riskyNear)”")
         }
         return .allow
@@ -752,7 +825,7 @@ enum SemanticSafetyGate {
             )
         }
 
-        if normAct == "open" {
+        if SafetyProfile.selected() == .strict && normAct == "open" {
             let low = argument.lowercased()
             if ["terminal", "iterm", "iterm2", "script editor", "automator"].contains(where:{ low.contains($0) }) {
                 return .flagged(reason:"Opening execution tool (\(argument))", context:argument)

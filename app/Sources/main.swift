@@ -668,6 +668,106 @@ final class Panel: NSPanel {
     override var canBecomeMain: Bool {false}
 }
 
+/// Headless CLI run configuration for automated benchmark/launcher invocations (`--run-prompt <file>` or `--prompt <text>`).
+struct CLIHeadlessConfig {
+    let prompt: String
+    let backend: Backend?
+    let model: String?
+    let thinking: ThinkingMode?
+    let unleash: Bool
+    let continuous: Bool
+    let isolated: Bool
+    let maxSeconds: TimeInterval
+    let maxTicks: Int
+
+    static func parse(_ args: [String]) -> CLIHeadlessConfig? {
+        var promptPath: String? = nil
+        var inlinePrompt: String? = nil
+        var backend: Backend? = nil
+        var model: String? = nil
+        var thinking: ThinkingMode? = nil
+        var unleash = false
+        var continuous = false
+        var isolated = false
+        var maxSeconds: TimeInterval = 600
+        var maxTicks = 600
+
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--run-prompt":
+                if i + 1 < args.count { promptPath = args[i + 1]; i += 1 }
+            case "--prompt":
+                if i + 1 < args.count { inlinePrompt = args[i + 1]; i += 1 }
+            case "--backend":
+                if i + 1 < args.count {
+                    let raw = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    backend = Backend.allCases.first { $0.rawValue.lowercased() == raw }
+                        ?? (raw == "claude" ? .claudeCode : raw == "codex" ? .codexCLI : raw == "agy" ? .antigravity : nil)
+                    i += 1
+                }
+            case "--model":
+                if i + 1 < args.count { model = args[i + 1]; i += 1 }
+            case "--thinking":
+                if i + 1 < args.count {
+                    switch args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                    case "off", "0", "none", "never": thinking = .never
+                    case "deep", "high", "always": thinking = .deep
+                    case "auto", "adaptive", "metacognitive": thinking = .adaptive
+                    default: break
+                    }
+                    i += 1
+                }
+            case "--unleash":
+                unleash = true
+            case "--continuous", "--live":
+                continuous = true
+            case "--isolated":
+                isolated = true
+            case "--max-seconds":
+                if i + 1 < args.count, let v = Double(args[i + 1]), v >= 15 { maxSeconds = v; i += 1 }
+            case "--max-ticks", "--max-turns":
+                if i + 1 < args.count, let v = Int(args[i + 1]), v >= 1 { maxTicks = v; i += 1 }
+            default:
+                break
+            }
+            i += 1
+        }
+
+        let resolvedPrompt: String
+        if let path = promptPath {
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+                fputs("[blueski-cli] Error: cannot read prompt file at \(path)\n", stderr)
+                fflush(stderr)
+                exit(2)
+            }
+            resolvedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let text = inlinePrompt {
+            resolvedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            return nil
+        }
+
+        guard !resolvedPrompt.isEmpty else {
+            fputs("[blueski-cli] Error: prompt is empty.\n", stderr)
+            fflush(stderr)
+            exit(2)
+        }
+        return CLIHeadlessConfig(
+            prompt: resolvedPrompt,
+            backend: backend,
+            model: model,
+            thinking: thinking,
+            unleash: unleash,
+            continuous: continuous,
+            isolated: isolated,
+            maxSeconds: maxSeconds,
+            maxTicks: maxTicks
+        )
+    }
+}
+
 @MainActor final class Delegate: NSObject, NSApplicationDelegate {
     let s = Session(loadSavedProvider: true)
     var panel: Panel!
@@ -686,8 +786,136 @@ final class Panel: NSPanel {
     private var lastEscAt: TimeInterval = 0
     private var lastExpandedAt: TimeInterval = 0
     private var permPollTick = 0
+    private var cliSignalSources: [DispatchSourceSignal] = []
+
+    private func startHeadlessCLIRun(_ cli: CLIHeadlessConfig) {
+        s.configureForHeadlessCLI(
+            backend: cli.backend,
+            model: cli.model,
+            thinking: cli.thinking,
+            unleash: cli.unleash,
+            continuous: cli.continuous,
+            isolated: cli.isolated,
+            maxSeconds: cli.maxSeconds,
+            maxTicks: cli.maxTicks
+        )
+        s.onEmergencyStopHook = { [weak self] in
+            self?.liveControls.stopGlobalHotkeysAndObservers()
+            _ = HoldTracker.shared.releaseAll()
+            Events.releaseAllModifiers()
+            HarnessRuntime.shared.reset()
+            GeminiLiveClient.shared.reset()
+            print("Esc pressed twice")
+            fflush(stdout)
+            exit(130)
+        }
+        liveControls.onSignal = { [weak self] sig in
+            guard let self else { return }
+            switch sig {
+            case .emergencyStop:
+                self.s.emergencyStop()
+            default:
+                break
+            }
+        }
+        liveControls.startGlobalHotkeysAndObservers()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(changed), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+
+        for sig in [SIGINT, SIGTERM] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { [weak self] in
+                guard let self else { exit(0) }
+                self.liveControls.stopGlobalHotkeysAndObservers()
+                self.s.stop("Stopped by signal.")
+                _ = HoldTracker.shared.releaseAll()
+                Events.releaseAllModifiers()
+                HarnessRuntime.shared.reset()
+                GeminiLiveClient.shared.reset()
+                print("[blueski-cli] Interrupted cleanly.")
+                fflush(stdout)
+                exit(0)
+            }
+            src.resume()
+            cliSignalSources.append(src)
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for _ in 0..<20 {
+                self.s.refresh()
+                if let app = self.s.target, app.isActive { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            self.s.refresh()
+            let t0 = ProcessInfo.processInfo.systemUptime
+            print("[blueski-cli] start backend=\(self.s.provider.backend.rawValue) model=\(self.s.provider.effectiveModel) target=\(self.s.name) continuous=\(cli.continuous) unleash=\(cli.unleash) trusted=\(self.s.trusted) screen=\(CGPreflightScreenCaptureAccess())")
+            fflush(stdout)
+            if !self.s.provider.ready {
+                fputs("[blueski-cli] Error: provider \(self.s.provider.backend.rawValue) is not ready.\n", stderr)
+                fflush(stderr)
+                exit(1)
+            }
+            self.s.beginGoal(cli.prompt)
+
+            var lastLoggedStatus = ""
+            var idlePolls = 0
+            while true {
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                let curStatus = SecretRedactor.redact(self.s.status)
+                if curStatus != lastLoggedStatus && !curStatus.isEmpty {
+                    lastLoggedStatus = curStatus
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - t0).rounded())
+                    print("[blueski-cli +\(elapsed)s] \(curStatus)")
+                    fflush(stdout)
+                }
+                if !self.s.busy && self.s.goal == nil {
+                    idlePolls += 1
+                    if idlePolls >= 2 { break }
+                } else {
+                    idlePolls = 0
+                }
+                if ProcessInfo.processInfo.systemUptime - t0 >= cli.maxSeconds + 5.0 {
+                    self.s.stop("CLI max-seconds limit reached.")
+                    break
+                }
+            }
+            let totalS = Int((ProcessInfo.processInfo.systemUptime - t0).rounded())
+            print("[blueski-cli +\(totalS)s] finished status=\(SecretRedactor.redact(self.s.status))")
+            fflush(stdout)
+            self.liveControls.stopGlobalHotkeysAndObservers()
+            _ = HoldTracker.shared.releaseAll()
+            Events.releaseAllModifiers()
+            HarnessRuntime.shared.reset()
+            GeminiLiveClient.shared.reset()
+            exit(0)
+        }
+    }
+
+    private func installStandardEditMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+        NSApp.mainMenu = mainMenu
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let cli = CLIHeadlessConfig.parse(CommandLine.arguments) {
+            startHeadlessCLIRun(cli)
+            return
+        }
+        installStandardEditMenu()
         SoundTriggerMonitor.shared.attach(session: s)
         SoundTriggerMonitor.shared.syncWithPreferences()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -749,7 +977,12 @@ final class Panel: NSPanel {
             self.showExpanded()
         }
         s.setAgents(UserDefaults.standard.object(forKey: "agentsEnabled") as? Bool ?? true)
-        HarnessRuntime.shared.prewarm(backend: s.provider.backend, model: s.provider.effectiveModel, preferences:s.provider.customPreferences)
+        HarnessRuntime.shared.prewarm(
+            backend: s.provider.backend,
+            model: s.provider.effectiveModel,
+            preferences: s.provider.customPreferences,
+            systemPrompt: s.provider.backend == .antigravity ? AntigravityFastKernel.systemPrompt(unleashed: s.unleashed) : ""
+        )
         LocalBrain.prewarm()
         _ = VisionSampler.warmup
         s.panelContains = { [weak self] point in
@@ -979,7 +1212,7 @@ final class Panel: NSPanel {
     }
     @objc func changed() {
         s.refresh()
-        if panel.isVisible && (s.expanded || s.handsFree || s.pushToTalkActive) {
+        if let panel, panel.isVisible && (s.expanded || s.handsFree || s.pushToTalkActive) {
             s.prewarmWindow()
         }
     }

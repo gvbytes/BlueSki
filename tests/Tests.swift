@@ -117,8 +117,12 @@ import CoreGraphics
         }
         for review in ["⌘W","cmd+shift+k","ctrl+alt+f12","shift+cmd+d","shift+cmd+delete","ctrl+return","x"] {
             let parsed = Shortcut.parse(review)!
-            guard case .confirm = SafetyGuard.evaluate(shortcut:parsed) else {fatalError("Expected review \(review)")}
-            check(SafetyGuard.isRiskyShortcut(parsed),"Reviewed chords cannot be replayed")
+            guard case .confirm = SafetyGuard.evaluate(shortcut:parsed, profile:.strict) else {fatalError("Expected strict review \(review)")}
+            check(SafetyGuard.isRiskyShortcut(parsed, profile:.strict),"Strict reviewed chords cannot be replayed")
+        }
+        for everyday in ["⌘W","cmd+s","cmd+k","cmd+backspace","cmd+enter","x"] {
+            let parsed = Shortcut.parse(everyday)!
+            check(SafetyGuard.evaluate(shortcut:parsed, profile:.balanced) == .allow,"Balanced allows everyday shortcut \(everyday)")
         }
         guard case .deny = SafetyGuard.evaluate(shortcut:selectWord,isSecureField:true) else {fatalError("Secure input takes precedence")}
         count += 1
@@ -484,7 +488,8 @@ import CoreGraphics
         if case .confirm = SafetyGuard.evaluate(nearbyTexts:["Subtotal","Buy now"]) {count += 1} else {preconditionFailure("coordinate risky target must confirm")}
         if case .deny = SafetyGuard.evaluate(isSecureField:true) {count += 1} else {preconditionFailure("secure field must deny")}
         if case .deny = SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+q")!) {count += 1} else {preconditionFailure("cmd+q must deny")}
-        if case .confirm = SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+backspace")!) {count += 1} else {preconditionFailure("cmd+backspace must confirm")}
+        if case .confirm = SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+backspace")!, profile:.strict) {count += 1} else {preconditionFailure("cmd+backspace must confirm in strict mode")}
+        check(SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+backspace")!, profile:.balanced) == .allow,"cmd+backspace allowed in balanced mode")
         check(SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+t")!) == .allow,"safe shortcut allowed")
         if case .confirm = SafetyGuard.evaluate(url:URL(string:"https://shop.example.com/checkout")!) {count += 1} else {preconditionFailure("checkout url must confirm")}
         check(SafetyGuard.evaluate(url:URL(string:"https://www.wikipedia.org/")!) == .allow,"safe url allowed")
@@ -497,9 +502,9 @@ import CoreGraphics
         check(!SafetyGuard.isDangerousShellText("please format the weekly report"),"allow ordinary prose")
         if case .deny = SafetyGuard.evaluate(typedText:"s\\udo rm -rf /") {count += 1} else {preconditionFailure("obfuscated shell must deny")}
         check(SafetyGuard.leavesFieldThenActivates("hello\t "),"detect tab-then-space focus escape")
-        if case .confirm = SafetyGuard.evaluate(typedText:"hello\t\n") {count += 1} else {preconditionFailure("tab-then-enter must confirm")}
-        if case .confirm = SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+enter")!) {count += 1} else {preconditionFailure("cmd+enter send must confirm")}
-        if case .confirm = SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+shift+d")!) {count += 1} else {preconditionFailure("cmd+shift+d send must confirm")}
+        if case .confirm = SafetyGuard.evaluate(typedText:"hello\t\n", profile:.strict) {count += 1} else {preconditionFailure("tab-then-enter must confirm in strict mode")}
+        if case .confirm = SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+enter")!, profile:.strict) {count += 1} else {preconditionFailure("cmd+enter send must confirm in strict mode")}
+        if case .confirm = SafetyGuard.evaluate(shortcut:Shortcut.parse("cmd+shift+d")!, profile:.strict) {count += 1} else {preconditionFailure("cmd+shift+d send must confirm in strict mode")}
         if case .confirm = SafetyGuard.evaluate(label:"Buy now", shortcut:Shortcut.parse("enter")!) {count += 1} else {preconditionFailure("enter on focused Buy now must confirm")}
         let fakeOAI = "sk" + "-live-secret99999"
         let fakeGem = "AIza" + "SyAbCdEfGhIjKlMnOpQrStUvWxYz1234"

@@ -11,6 +11,10 @@ enum FastStreamItem: Equatable {
     case typeIntoSemantic(field: String, text: String)
     case menuSemantic(query: String)
     case spotlight(scope: SpotlightScope, query: String, autoSubmit: Bool)
+    case paste(text: String)
+    case switchTab(query: String)
+    case waitFor(label: String, timeoutMs: Int)
+    case requestScreenshot
     case awaitSettle(timeoutMs: Int)
     case watchChange(timeoutMs: Int)
     case recallFrame(secondsAgo: Double?)
@@ -33,12 +37,84 @@ enum FastActionDSL {
         "move", "click", "click_xy", "click_pointer",
         "double_click_xy", "double_click_pointer",
         "right_click_xy", "right_click_pointer",
-        "drag", "path", "type", "key", "hold", "keydown", "keyup", "mousedown", "mouseup", "release", "scroll",
-        "open", "visit", "search", "wait", "inspect",
+        "drag", "path", "type", "paste", "key", "hold", "keydown", "keyup", "mousedown", "mouseup", "release", "scroll",
+        "open", "visit", "search", "switch_tab", "wait", "wait_for", "screenshot", "inspect",
         "click_label", "type_into", "menu", "spotlight", "await_settle", "watch_change", "recall_frame", "think_deep", "escalate",
         "annotate_box", "annotate_circle", "annotate_line", "annotate_label",
         "done", "answer"
     ]
+
+    /// Actions permitted to carry an empty `argument` string in compact JSON step payloads.
+    static let zeroArgActions: Set<String> = [
+        "click", "click_pointer", "double", "double_click_pointer", "right", "right_click_pointer",
+        "release", "await_settle", "watch_change", "screenshot", "done", "noop"
+    ]
+
+    /// Translate one streamed JSON step (`{"action":...,"argument":...}`) into a `FastStreamItem`
+    /// while preserving verbatim multi-line text for `type` and `paste`.
+    static func fromJSONStep(action rawAction: String, argument rawArg: String, allowedActions: Set<String> = Set(allLoopActions)) -> FastStreamItem? {
+        let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedArg = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch action {
+        case "type", "text":
+            guard allowedActions.contains("type"), !rawArg.isEmpty, rawArg.count <= 4000 else { return nil }
+            return .command(Decision(action: "type", argument: rawArg))
+        case "paste", "clipboard_paste":
+            guard allowedActions.contains("paste") || allowedActions.contains("type"), !rawArg.isEmpty, rawArg.count <= 8000 else { return nil }
+            return .paste(text: rawArg)
+        case "switch_tab", "tab":
+            guard allowedActions.contains("switch_tab") || allowedActions.contains("click"), !trimmedArg.isEmpty, trimmedArg.count <= 140 else { return nil }
+            return .switchTab(query: trimmedArg)
+        case "wait_for":
+            guard allowedActions.contains("wait_for") || allowedActions.contains("wait") else { return nil }
+            let (label, ms) = parseWaitForArg(trimmedArg)
+            guard !label.isEmpty else { return nil }
+            return .waitFor(label: label, timeoutMs: ms)
+        case "screenshot", "look":
+            guard allowedActions.contains("screenshot") || allowedActions.contains("inspect") else { return nil }
+            return .requestScreenshot
+        case "done", "answer", "finish", "clarify":
+            return .done(trimmedArg)
+        case "click_xy":
+            guard allowedActions.contains("click_xy") || allowedActions.contains("click"),
+                  let pt = NormalizedPoint.parse(trimmedArg) else { return nil }
+            return .command(Decision(action: "click_xy", argument: pt.formatted))
+        case "double_click_xy":
+            guard allowedActions.contains("double_click_xy") || allowedActions.contains("click"),
+                  let pt = NormalizedPoint.parse(trimmedArg) else { return nil }
+            return .command(Decision(action: "double_click_xy", argument: pt.formatted))
+        case "right_click_xy":
+            guard allowedActions.contains("right_click_xy") || allowedActions.contains("click"),
+                  let pt = NormalizedPoint.parse(trimmedArg) else { return nil }
+            return .command(Decision(action: "right_click_xy", argument: pt.formatted))
+        case "type_into", "fill":
+            guard allowedActions.contains("type_into") || allowedActions.contains("type") else { return nil }
+            let parts = rawArg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+            return .typeIntoSemantic(field: parts[0], text: parts[1])
+        case "annotate_box", "annotate_circle", "annotate_line", "annotate_label":
+            guard allowedActions.contains(action), !trimmedArg.isEmpty else { return nil }
+            return .command(Decision(action: action, argument: trimmedArg))
+        default:
+            let line = trimmedArg.isEmpty ? action : "\(action) \(trimmedArg)"
+            return parseLine(line, allowedActions: allowedActions)
+        }
+    }
+
+    static func parseWaitForArg(_ raw: String) -> (label: String, timeoutMs: Int) {
+        let parts = raw.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        let label = unquoteTextArg(parts[0]) ?? parts[0]
+        var timeoutMs = 3000
+        if parts.count == 2 {
+            let cleanMs = parts[1].lowercased().replacingOccurrences(of: "ms", with: "").trimmingCharacters(in: .whitespaces)
+            if let v = Int(cleanMs) {
+                timeoutMs = max(300, min(10_000, v))
+            }
+        }
+        return (String(label.prefix(120)), timeoutMs)
+    }
 
     static let systemPrompt: String = """
     You are Blueski, a low-latency macOS desktop control loop.
@@ -157,6 +233,27 @@ enum FastActionDSL {
             guard allowedActions.contains("type"), let clean = unquoteTextArg(argRaw),
                   !clean.isEmpty, clean.count <= 1200 else { return nil }
             return .command(Decision(action: "type", argument: clean))
+
+        case "paste", "clipboard_paste":
+            guard allowedActions.contains("paste") || allowedActions.contains("type"),
+                  let clean = unquoteTextArg(argRaw), !clean.isEmpty, clean.count <= 8000 else { return nil }
+            return .paste(text: clean)
+
+        case "switch_tab", "tab":
+            guard allowedActions.contains("switch_tab") || allowedActions.contains("click") else { return nil }
+            let clean = unquoteTextArg(argRaw) ?? argRaw
+            guard !clean.isEmpty, clean.count <= 140 else { return nil }
+            return .switchTab(query: clean)
+
+        case "wait_for":
+            guard allowedActions.contains("wait_for") || allowedActions.contains("wait") else { return nil }
+            let (label, ms) = parseWaitForArg(argRaw)
+            guard !label.isEmpty else { return nil }
+            return .waitFor(label: label, timeoutMs: ms)
+
+        case "screenshot", "look":
+            guard allowedActions.contains("screenshot") || allowedActions.contains("inspect") else { return nil }
+            return .requestScreenshot
 
         case "key", "press", "shortcut":
             guard allowedActions.contains("key") else { return nil }
@@ -583,5 +680,46 @@ struct SpeechChunkDelta: Equatable, Sendable {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
+    }
+}
+
+/// Compact (~420-token) native `steps`-first JSON kernel injected once into Antigravity ACP via
+/// `_meta.antigravity.systemPrompt.append` so prompt & standby caches stay 100% hot across turns.
+enum AntigravityFastKernel {
+    private static let corePrompt: String = """
+    You are Blueski, an ultra-fast native macOS desktop agent. Do NOT call any built-in coding, shell, or file tools.
+    Output ONLY one raw JSON object (no markdown fences, no commentary, no extra keys before "steps"):
+    {"steps":[{"action":"<verb>","argument":"<value>"}]}
+    Emit "steps" FIRST with 1 to 6 safe actions so step 1 executes while later steps stream.
+    When the user's action request is finished, emit {"steps":[{"action":"done","argument":""}]} (empty argument unless answering a question!).
+    When answering a user's question, emit {"steps":[{"action":"done","argument":"<concise factual answer>"}]}.
+
+    DOM-FIRST SPEED:
+    - Read overlay controls ([Menu], [Popover], [Sheet], [Dialog]) FIRST before background controls.
+    - Prefer exact [ID] controls, roles, values, focus, open_windows, and browser_tabs before requesting pixels.
+    - If controls are missing or you need visual/spatial/layout inspection, emit {"action":"screenshot","argument":""} to receive an annotated live screenshot on the next turn.
+
+    ACTIONS:
+    - click: "<ID>" (preferred from controls) or "X,Y" (0..1000 window coords)
+    - double / right: "X,Y"
+    - drag: "X1,Y1->X2,Y2" | path: "X1,Y1->X2,Y2->X3,Y3" (continuous stroke)
+    - type: "<short text>" | paste: "<long text>" (instant clipboard paste for paragraphs/code/URLs)
+    - key: "<chord>" (e.g. "enter", "cmd+t", "cmd+l", "tab", "escape")
+    - scroll: "down 350" or "up 350"
+    - open: "<AppName>" | visit: "<https://...>" | search: "<query>"
+    - switch_tab: "<tab title substring>" (jumps directly to an open tab listed in browser_tabs)
+    - click_label: "<visible label>" | type_into: "<field label> | <text>" | menu: "<menu item>"
+    - spotlight: "<query>" | wait_for: "<label> | <ms>" (waits at $0 until control appears)
+    - await_settle: "<ms>" | watch_change: "<ms>" (waits at $0 for opponent/screen change in ongoing sessions)
+    - screenshot: "" (attach live screenshot next turn) | inspect: "X,Y,W,H" (HD crop)
+    - think_deep: "<reason>" (only if deep reasoning is genuinely needed)
+    - confirm: "<question>" (before irreversible send/delete/payment) | done: "<answer or empty>"
+    """
+
+    static func systemPrompt(unleashed: Bool) -> String {
+        if unleashed {
+            return corePrompt + "\nUNLEASHED MODE: User granted full access; execute requested actions immediately without confirm pauses."
+        }
+        return corePrompt
     }
 }

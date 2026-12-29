@@ -640,7 +640,7 @@ import CryptoKit
         // 9f. 6-Step Desktop Batch Schema
         let desktopSchema = CodexAppServer.allDynamicToolSchemas().first(where:{($0["name"] as? String) == "desktop"})
         let stepsSchema = ((desktopSchema?["inputSchema"] as? [String:Any])?["properties"] as? [String:Any])?["steps"] as? [String:Any]
-        check((stepsSchema?["maxItems"] as? Int) == 6,"Codex desktop tool schema supports up to 6 batched steps")
+        check((stepsSchema?["maxItems"] as? Int) == 24,"Codex desktop tool schema supports up to 24 batched steps")
 
         // 10. v2.3.1 Stabilization Regressions (Build 34)
         // 10a. P0 Live Audio Tool Interruption: interruptAll cancels ALL active desktop/file/camera tasks < 50ms & blocks stale responses!
@@ -714,12 +714,15 @@ import CryptoKit
         UserDefaults.standard.set(true,forKey:"nativeRealtimeVoice")
         let prevConsent = Session.liveMediaConsentAccepted
         let prevProvider = s.provider
+        let prevSafetyOverride = SafetyProfile.processOverride
+        SafetyProfile.processOverride = .strict
         Session.liveMediaConsentAccepted = false
         s.provider = liveCfg
         s.handsFree = false; s.liveAudioActive = false; s.busy = false; s.pending = nil
         s.microphone()
-        check(!s.liveAudioActive && s.pending != nil && s.approval.contains("streams microphone audio"),"First live audio+vision activation requires explicit user consent")
+        check(!s.liveAudioActive && s.pending != nil && s.approval.contains("streams microphone audio"),"Strict profile requires explicit user consent before first live audio+vision activation")
         s.stop("Reset.")
+        SafetyProfile.processOverride = prevSafetyOverride
         s.provider = prevProvider
         Session.liveMediaConsentAccepted = prevConsent
         UserDefaults.standard.set(oldLive,forKey:"nativeRealtimeVoice")

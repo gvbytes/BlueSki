@@ -104,11 +104,13 @@ private struct LiveExecutionHUDView: View {
     private let model = LiveHUDModel()
     private var panel: NSPanel?
     private var hideTask: Task<Void, Never>?
+    var suppressed = false
 
     private init() {}
 
     private var canShowUI: Bool {
-        ProcessInfo.processInfo.environment["BLUESKI_HEADLESS_TEST"] != "1"
+        !suppressed
+            && ProcessInfo.processInfo.environment["BLUESKI_HEADLESS_TEST"] != "1"
             && ProcessInfo.processInfo.environment["CI"] == nil
             && NSApp != nil
             && NSApp.delegate != nil

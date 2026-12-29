@@ -2,6 +2,44 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+private final class ThoughtHUDThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = ""
+    private var lastUpdateAt: TimeInterval = 0
+
+    func append(_ chunk: String) -> String? {
+        lock.withLock {
+            buffer.append(chunk)
+            if buffer.count > 220 {
+                buffer = String(buffer.suffix(220))
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastUpdateAt >= 0.14 else { return nil }
+            lastUpdateAt = now
+            let cleaned = buffer.replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : String(cleaned.suffix(76))
+        }
+    }
+}
+
+private final class ACPHandoffBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pendingSummary: String?
+
+    func store(_ summary: String) {
+        lock.withLock { pendingSummary = summary }
+    }
+
+    func consume() -> String? {
+        lock.withLock {
+            let out = pendingSummary
+            pendingSummary = nil
+            return out
+        }
+    }
+}
+
 /// Configuration & provider routing for BlueSki's continuous fast execution loop.
 enum ContinuousLoopConfig {
     static let defaultKey = "continuousFastLoop"
@@ -9,7 +47,42 @@ enum ContinuousLoopConfig {
     static let maxTicksPerGoal = 200
     static let defaultQuietPeriodMs: Int64 = 25
     static let liveFrameMaxEdge: CGFloat = 1280
+    static let fastVisualFrameMaxEdge: CGFloat = 768
     static let liveFrameFPS: Int = 12
+
+    /// Zero-hardcoding DOM-first vision policy: skips uploading heavy screenshots when macOS Accessibility
+    /// already exposes a rich interactive control tree, while immediately attaching adaptive-resolution frames
+    /// whenever visual inspection, sparse/canvas UI, failures, or explicit `screenshot` requests occur.
+    static func shouldAttachImage(
+        backend: Backend,
+        controlCount: Int,
+        isContinuous: Bool,
+        isReadOnlyQuestion: Bool,
+        needsDetail: Bool,
+        isLocateQuery: Bool,
+        explicitScreenshotRequested: Bool,
+        hasRetryCrosshair: Bool,
+        hadFailureOrStall: Bool
+    ) -> Bool {
+        if explicitScreenshotRequested || hasRetryCrosshair || isContinuous || isReadOnlyQuestion || needsDetail || isLocateQuery || hadFailureOrStall {
+            return true
+        }
+        if backend == .antigravity && controlCount >= 6 {
+            return false
+        }
+        return true
+    }
+
+    static func adaptiveFrameMaxEdge(
+        backend: Backend,
+        isContinuous: Bool,
+        needsDetail: Bool
+    ) -> CGFloat {
+        if needsDetail { return liveFrameMaxEdge }
+        if isContinuous { return ReactiveAutopilot.fastContinuousMaxEdge }
+        if backend == .antigravity { return fastVisualFrameMaxEdge }
+        return liveFrameMaxEdge
+    }
 
     /// Bound conversation history and strip stale images so HTTP/SSE loops never re-upload old frames.
     static func compactImageHistory(
@@ -149,11 +222,19 @@ enum ContinuousLoopConfig {
         let isMotorOverride = overrideConfig != nil
         let token = generation
         let engineLabel = isMotorOverride ? "Motor · \(configSnapshot.backend.rawValue)" : configSnapshot.backend.rawValue
-        let isContinuousSession = !task.pausedQuestionMode && ReactiveAutopilot.isContinuousTask(task.request)
-        let activeFrameMaxEdge: CGFloat = isContinuousSession ? ReactiveAutopilot.fastContinuousMaxEdge : ContinuousLoopConfig.liveFrameMaxEdge
+        let isContinuousSession = !task.pausedQuestionMode && (self.forceContinuousLoop || ReactiveAutopilot.isContinuousTask(task.request))
+        let needsVisualDetail = VisualIntent.needsDetail(task.request)
+        let activeFrameMaxEdge: CGFloat = ContinuousLoopConfig.adaptiveFrameMaxEdge(
+            backend: configSnapshot.backend,
+            isContinuous: isContinuousSession,
+            needsDetail: needsVisualDetail
+        )
         let tRunStart = ProcessInfo.processInfo.systemUptime
         var promptCacheKey = "blueski-loop-" + UUID().uuidString
-        let actionDeadline = tRunStart + (isContinuousSession ? 600.0 : 120.0)
+        let defaultDeadlineSeconds: TimeInterval = isContinuousSession ? 600.0 : 120.0
+        let deadlineSeconds: TimeInterval = max(15.0, self.cliMaxSeconds ?? defaultDeadlineSeconds)
+        let actionDeadline = tRunStart + deadlineSeconds
+        let maxTicks = max(1, self.cliMaxTicks ?? ContinuousLoopConfig.maxTicksPerGoal)
 
         busy = true
         status = "\(engineLabel) · continuous loop…"
@@ -161,6 +242,9 @@ enum ContinuousLoopConfig {
 
         if configSnapshot.backend == .openAI {
             OpenAIResponsesSocket.shared.resetChain()
+        } else if configSnapshot.backend == .antigravity {
+            // Start each distinct goal on a clean pre-warmed standby ACP session (0 ms setup).
+            HarnessRuntime.shared.startFreshACPTaskSession()
         }
 
         final class LoopRuntimeState: @unchecked Sendable {
@@ -209,6 +293,14 @@ enum ContinuousLoopConfig {
             var lastBrainMs = 0
             var lastActMs = 0
             var lastActionHeadline = ""
+            var forceScreenshotNextTick = false
+            var modelEscalation = ModelEscalationTracker(maxEscalationsPerGoal: 3)
+            let acpHandoffBox = ACPHandoffBox()
+            var lastACPPrecompactWindow = -1
+            var latestAppliedHandoff = ""
+            var executedActionLog: [String] = []
+            var hadWarmACPSession = false
+            var lastTurnWasModelEscalated = false
         }
 
         let state = LoopRuntimeState()
@@ -253,10 +345,10 @@ enum ContinuousLoopConfig {
                 var pendingFeedback: String? = nil
                 var latestViewForVerify = Observation(app: self.name, title: initialTitle, url: initialPage.url?.absoluteString ?? "")
 
-                for tick in 0..<ContinuousLoopConfig.maxTicksPerGoal {
+                for tick in 0..<maxTicks {
                     guard token == self.generation, !Task.isCancelled else { return }
                     guard ProcessInfo.processInfo.systemUptime < actionDeadline else {
-                        self.endGoal("Loop timed out safely after 120s.", badge: .needsAttention)
+                        self.endGoal("Loop timed out safely after \(Int(deadlineSeconds))s.", badge: .needsAttention)
                         return
                     }
 
@@ -742,6 +834,110 @@ enum ContinuousLoopConfig {
                             stepResults.append(typeRes.receipt.receiptLine)
                             return false
 
+                        case .paste(let text):
+                            guard modeSnapshot.allowsChanges else {
+                                stepResults.append("Preview only; skipped paste.")
+                                return false
+                            }
+                            if let denied = InputAuthorityGate.shared.checkDispatch() {
+                                state.ledger.recordUnsent(label: "paste (\(text.count) chars)", failureCode: denied)
+                                if denied == .userTakeover { state.userTookOver = true; shouldContinueLoop = false }
+                                return false
+                            }
+                            self.refresh()
+                            guard let activeApp = self.target, (modeSnapshot == .background || activeApp.isActive) else {
+                                stepResults.append("No active app for paste.")
+                                return false
+                            }
+                            let pRoot = AXUIElementCreateApplication(activeApp.processIdentifier)
+                            guard let pWin: AXUIElement = attr(pRoot, "AXFocusedWindow") else {
+                                stepResults.append("No focused window for paste.")
+                                return false
+                            }
+                            let pNum = state.ledger.begin(label: "paste (\(text.count) chars)", hasTyping: true)
+                            let pasteTarget = InputTarget(pid: activeApp.processIdentifier, window: pWin, background: modeSnapshot == .background)
+                            do {
+                                let allowWeb = InputTarget.prefersWebAreaTyping(bundleID: activeApp.bundleIdentifier, name: self.name) || tickEmittedCommands > 0
+                                let msg = try await pasteTarget.paste(text, allowWebArea: allowWeb)
+                                tickEmittedCommands += 1
+                                state.totalActions += 1
+                                state.guardState.noteOwnKeyboard()
+                                state.ledger.finish(number: pNum, stage: .completed)
+                                LiveScreenFeed.shared.markActionDispatched(quietPeriodMs: state.cadence.earlyInputMs)
+                                TimeTravelUndoManager.shared.record(
+                                    actionSignature: "paste \(text.prefix(32))",
+                                    appBundleID: activeApp.bundleIdentifier,
+                                    windowTitle: latestViewForVerify.title,
+                                    kind: .typedText(charCount: text.count, bundleID: activeApp.bundleIdentifier)
+                                )
+                                stepResults.append("\(msg) (\(text.count) chars)")
+                                return true
+                            } catch {
+                                state.hadFailures = true
+                                let code = ActionFailureCode.classify(error)
+                                state.ledger.finish(number: pNum, stage: .notSent, failureCode: code, detail: error.localizedDescription)
+                                stepResults.append("Paste failed: \(error.localizedDescription)")
+                                return false
+                            }
+
+                        case .switchTab(let query):
+                            guard modeSnapshot.allowsChanges else {
+                                stepResults.append("Preview only; skipped switch_tab '\(query)'.")
+                                return false
+                            }
+                            if let denied = InputAuthorityGate.shared.checkDispatch() {
+                                state.ledger.recordUnsent(label: "switch_tab \(query.prefix(28))", failureCode: denied)
+                                if denied == .userTakeover { state.userTookOver = true; shouldContinueLoop = false }
+                                return false
+                            }
+                            self.refresh()
+                            guard let activeApp = self.target, (modeSnapshot == .background || activeApp.isActive) else {
+                                stepResults.append("No active app for switch_tab '\(query)'.")
+                                return false
+                            }
+                            let tRoot = AXUIElementCreateApplication(activeApp.processIdentifier)
+                            let tWin: AXUIElement? = attr(tRoot, "AXFocusedWindow")
+                            let tNum = state.ledger.begin(label: "switch_tab \(query.prefix(28))")
+                            if let tWin, let activated = BrowserContext.activateTab(matching: query, in: tWin) {
+                                tickEmittedCommands += 1
+                                state.totalActions += 1
+                                self.windowCache = nil
+                                state.ledger.finish(number: tNum, stage: .completed)
+                                LiveScreenFeed.shared.markActionDispatched(quietPeriodMs: 120)
+                                stepResults.append("Switched to tab '\(activated)'")
+                                return true
+                            }
+                            state.hadFailures = true
+                            state.ledger.finish(number: tNum, stage: .notSent, failureCode: .unconfirmed)
+                            stepResults.append("Tab matching '\(query)' not found in \(self.name).")
+                            return false
+
+                        case .waitFor(let label, let timeoutMs):
+                            self.status = "Waiting for '\(label)'…"
+                            let waitDeadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1000.0
+                            var appeared = false
+                            while ProcessInfo.processInfo.systemUptime < waitDeadline {
+                                guard token == self.generation, !Task.isCancelled else { return false }
+                                self.refresh()
+                                if let appNow = self.target {
+                                    let wRoot = AXUIElementCreateApplication(appNow.processIdentifier)
+                                    if let wWin: AXUIElement = attr(wRoot, "AXFocusedWindow"),
+                                       findControlFast(wWin, matching: label) != nil {
+                                        appeared = true
+                                        break
+                                    }
+                                }
+                                try? await Task.sleep(nanoseconds: 80_000_000)
+                            }
+                            self.windowCache = nil
+                            stepResults.append(appeared ? "Element '\(label)' appeared" : "Timed out waiting \(timeoutMs)ms for '\(label)'")
+                            return appeared
+
+                        case .requestScreenshot:
+                            state.forceScreenshotNextTick = true
+                            stepResults.append("Live screenshot requested for next turn")
+                            return false
+
                         case .holdEdge(let control, let down, let normPt):
                             guard modeSnapshot.allowsChanges else {
                                 state.ledger.recordUnsent(label: "\(down ? "down" : "up") \(control.displayName)", failureCode: .paused, detail: "preview mode")
@@ -1181,13 +1377,40 @@ enum ContinuousLoopConfig {
                         ? Task.detached(priority: .userInitiated) { [w = curWin!] in scan(w) }
                         : nil
 
+                    let isReadOnlyQuestion = task.pausedQuestionMode
+                    let foundControls: [Control] = if let cachedControls {
+                        cachedControls
+                    } else if let axScanTask {
+                        await axScanTask.value
+                    } else {
+                        []
+                    }
+                    let explicitShotRequested = state.forceScreenshotNextTick || pendingInspectCrop != nil
+                    let attachImageForTick = ContinuousLoopConfig.shouldAttachImage(
+                        backend: configSnapshot.backend,
+                        controlCount: foundControls.count,
+                        isContinuous: isContinuousSession,
+                        isReadOnlyQuestion: isReadOnlyQuestion,
+                        needsDetail: needsVisualDetail,
+                        isLocateQuery: Planner.isLocateQuery(task.request),
+                        explicitScreenshotRequested: explicitShotRequested,
+                        hasRetryCrosshair: state.retryCrosshairPoint != nil,
+                        hadFailureOrStall: state.lastActionFailed || state.metacognition.noProgressStreak > 0
+                    )
+                    if attachImageForTick {
+                        state.forceScreenshotNextTick = false
+                    }
+
                     var frame: CapturedFrame? = nil
                     if self.visionEnabled && self.canShareWindow(curApp), let curWinID {
                         LiveScreenFeed.shared.setPrivacyPaused(false)
                         if !LiveScreenFeed.shared.isStreaming {
                             await LiveScreenFeed.shared.start(pid: curPID, bundleID: curBID, maxEdge: activeFrameMaxEdge, fps: ContinuousLoopConfig.liveFrameFPS)
                         }
-                        if tick == 0 {
+                        if !attachImageForTick {
+                            // Zero-wait non-blocking frame peek for pixel-diff telemetry on DOM-first turns (0 ms stall!).
+                            frame = LiveScreenFeed.shared.latestFrame(for: curPID, windowID: curWinID, allowSame: true)
+                        } else if tick == 0 {
                             frame = LiveScreenFeed.shared.latestFrame(for: curPID, windowID: curWinID, allowSame: true)
                             if frame == nil {
                                 frame = await LiveScreenFeed.shared.awaitSettledFrame(pid: curPID, bundleID: curBID, afterSequence: 0, maxWaitMs: 120, maxEdge: activeFrameMaxEdge)
@@ -1243,33 +1466,31 @@ enum ContinuousLoopConfig {
                         state.didClickThisTick = false
                     }
 
+                    let effectiveAttachImage = attachImageForTick || state.retryCrosshairPoint != nil
                     let skipDuplicateImage = tick > 0
                         && frame != nil
                         && frame!.sequence == state.lastSentFrameSeq
-                        && pendingInspectCrop == nil
+                        && !explicitShotRequested
                         && state.retryCrosshairPoint == nil
 
-                    // Start fast Vision OCR in parallel with AX scanning + BrowserContext lookup so latency stays max(ax, ocr).
+                    // Start fast Vision OCR ONLY when attaching an image and AX controls are sparse (or privacy redaction needed).
                     let earlyOCRTask: Task<[ScreenText], Never>? = {
-                        guard let rawFrame = frame, !skipDuplicateImage else { return nil }
-                        if cachedControls != nil && cachedControls!.count >= 4 && self.unleashed { return nil }
+                        guard effectiveAttachImage, let rawFrame = frame, !skipDuplicateImage else { return nil }
+                        if foundControls.count >= 4 && self.unleashed { return nil }
                         return Task.detached(priority: .userInitiated) {
                             WindowReader.recognizeWithCoords(rawFrame.image, detailed: false)
                         }
                     }()
                     defer { earlyOCRTask?.cancel() }
 
-                    let foundControls: [Control] = if let cachedControls {
-                        cachedControls
-                    } else if let axScanTask {
-                        await axScanTask.value
-                    } else {
-                        []
-                    }
                     state.totalObserveMs += Int(((ProcessInfo.processInfo.systemUptime - tObs) * 1000).rounded())
 
                     let curTitle = curWin.flatMap { attr($0, "AXTitle") as String? } ?? initialTitle
                     let curPage = curWin.map { BrowserContext.inspect(app: curApp, window: $0) } ?? PageInfo(url: nil, host: nil, title: "")
+                    let openWindows = DesktopInventory.openWindows(maxCount: 8)
+                    let browserTabs: [(title: String, selected: Bool, element: AXUIElement)] = (curWin != nil && BrowserContext.isBrowser(bundleID: curBID, name: self.name))
+                        ? BrowserContext.listTabs(in: curWin!, maxTabs: 12)
+                        : []
 
                     // State-graph LoopBreaker: catch repeating 1–4 step cycles and hard-block failed (state, action) repeats.
                     if tick > 0 && !state.lastActionSig.isEmpty {
@@ -1295,9 +1516,21 @@ enum ContinuousLoopConfig {
                             break
                         case .blockFailedRepeat(let hint):
                             _ = state.metacognition.recordLoopFriction(detail: "repeated failed action")
+                            _ = state.modelEscalation.recordStuck(
+                                escalationModel: ThinkingPolicy.escalationModel(
+                                    for: configSnapshot.backend,
+                                    currentModel: configSnapshot.effectiveModel
+                                )
+                            )
                             pendingFeedback = pendingFeedback.map { hint + " " + $0 } ?? hint
                         case .escalateCycle(_, _, let hint):
                             _ = state.metacognition.recordLoopFriction(detail: "state cycle detected")
+                            _ = state.modelEscalation.recordStuck(
+                                escalationModel: ThinkingPolicy.escalationModel(
+                                    for: configSnapshot.backend,
+                                    currentModel: configSnapshot.effectiveModel
+                                )
+                            )
                             pendingFeedback = pendingFeedback.map { hint + " " + $0 } ?? hint
                         case .haltAndAskUser(let reply):
                             self.endGoal(reply, badge: .needsAttention)
@@ -1315,14 +1548,13 @@ enum ContinuousLoopConfig {
                     var ocrHits: [ScreenText] = []
                     if !foundControls.isEmpty {
                         let redactLabels = !self.unleashed
-                        controlsEvidence = foundControls.prefix(45).enumerated()
+                        controlsEvidence = foundControls.prefix(80).enumerated()
                             .map { idx, item in
-                                let label = redactLabels ? SecretRedactor.redact(item.label) : item.label
-                                return "[\(idx + 1)] \(label)@(\(item.normX),\(item.normY))"
+                                item.compactLine(index: idx + 1) { redactLabels ? SecretRedactor.redact($0) : $0 }
                             }
-                            .joined(separator: " | ")
+                            .joined(separator: "\n")
                     }
-                    if let earlyOCRTask, (foundControls.count < 4 || !self.unleashed) {
+                    if let earlyOCRTask, effectiveAttachImage && (foundControls.count < 4 || !self.unleashed) {
                         ocrHits = await earlyOCRTask.value
                         if foundControls.count < 4 && !ocrHits.isEmpty {
                             let ocrStr = ocrHits.prefix(35).map { "\($0.text)@(\($0.normX),\($0.normY))" }.joined(separator: " | ")
@@ -1336,7 +1568,7 @@ enum ContinuousLoopConfig {
                     // red retry crosshair if needed, opaque black secret/injection bars, and Set-of-Mark badges.
                     SpatialAnchorLedger.shared.bindContext(windowID: curWinID, url: curPage.url?.absoluteString ?? self.activeHost)
                     let activeAnchorPins = SpatialAnchorLedger.shared.visualPins()
-                    let outgoingImage: CGImage? = (skipDuplicateImage ? nil : frame).map { rawFrame in
+                    let outgoingImage: CGImage? = (!effectiveAttachImage || skipDuplicateImage ? nil : frame).map { rawFrame in
                         let marks = foundControls.prefix(45).enumerated().map { idx, item in
                             MarkBox(index: idx + 1, minX: item.normBox.minX, minY: item.normBox.minY, width: item.normBox.width, height: item.normBox.height)
                         }
@@ -1400,10 +1632,19 @@ enum ContinuousLoopConfig {
                         pointerNorm: pointerNorm,
                         asrUncertainty: tickASRHint
                     )
-                    if skipDuplicateImage {
+                    if !openWindows.isEmpty {
+                        tickText += "\nopen_windows: [\(openWindows.map { "\"\($0)\"" }.joined(separator: ", "))]"
+                    }
+                    if !browserTabs.isEmpty {
+                        let tabLine = browserTabs.map { $0.selected ? "\"*ACTIVE* \($0.title)\"" : "\"\($0.title)\"" }.joined(separator: ", ")
+                        tickText += "\nbrowser_tabs: [\(tabLine)]"
+                    }
+                    if !effectiveAttachImage {
+                        tickText += "\nvision: dom-first (screenshot omitted for speed; emit screenshot action if visual inspection is needed)"
+                    } else if skipDuplicateImage {
                         tickText += "\nframe: unchanged (screen pixels visually identical to previous turn)"
                     }
-                    if !self.privateSession {
+                    if !self.privateSession && !self.isolatedSession {
                         if let episodicSummary = EpisodicRingBuffer.shared.metadataSummary(pid: curPID) {
                             tickText += "\n\(episodicSummary)"
                         }
@@ -1423,6 +1664,46 @@ enum ContinuousLoopConfig {
                     state.lastOfferedLedgerVersion = renderedLedger.offeredVersion
                     if !renderedLedger.text.isEmpty {
                         tickText += "\naction_feedback:\n\(renderedLedger.text)"
+                    }
+                    // Long-session stability: 1-turn stuck-model escalation & ACP rollover memory handoff.
+                    let escalationCandidate = ThinkingPolicy.escalationModel(
+                        for: configSnapshot.backend,
+                        currentModel: configSnapshot.effectiveModel
+                    )
+                    let (selectedTurnModel, isModelEscalated) = isReadOnlyQuestion
+                        ? (configSnapshot.effectiveModel, false)
+                        : state.modelEscalation.selectTurnModel(
+                            baseModel: configSnapshot.effectiveModel,
+                            escalationModel: escalationCandidate
+                        )
+                    var turnConfig = configSnapshot
+                    if isModelEscalated {
+                        turnConfig.model = selectedTurnModel
+                    }
+                    if configSnapshot.backend == .antigravity {
+                        let rolledOver = tick > 0 && state.hadWarmACPSession && !HarnessRuntime.shared.isACPSessionWarm
+                        if rolledOver || isModelEscalated || state.lastTurnWasModelEscalated {
+                            let handoff: String
+                            if let precomputed = state.acpHandoffBox.consume(), !precomputed.isEmpty {
+                                handoff = precomputed
+                            } else {
+                                handoff = await ContinuousMemoryCompactor.buildSessionHandoffSummary(
+                                    originalTask: task.request,
+                                    priorHandoff: state.latestAppliedHandoff,
+                                    recentActions: state.executedActionLog,
+                                    totalRounds: state.rounds
+                                )
+                            }
+                            state.latestAppliedHandoff = handoff
+                            if isModelEscalated {
+                                tickText = "[RECOVERY ESCALATION TURN — previous fast turns stalled; inspect carefully and advance the task cleanly]\n\(handoff)\n\n" + tickText
+                            } else {
+                                tickText = "\(handoff)\n\n" + tickText
+                            }
+                            if rolledOver { state.hadWarmACPSession = false }
+                        }
+                    } else if isModelEscalated {
+                        tickText = "[RECOVERY ESCALATION TURN — previous fast turns stalled; inspect carefully and advance the task cleanly]\n" + tickText
                     }
                     if let onset = speechOnsetFrame, frame == nil || onset.sequence != frame?.sequence {
                         state.history.append(ModelConfig.LoopMessage(
@@ -1469,6 +1750,10 @@ enum ContinuousLoopConfig {
                         self.endGoal("Daily API spend limit (\(SpendingGuard.formatUSD(limitUSD))) reached. Switch to Codex/Claude/Local ($0) or raise the limit.", badge: .needsAttention)
                         return
                     case .askToContinue(let spentUSD):
+                        if self.unleashed || self.headlessCLIMode {
+                            state.nextSpendCheckpointUSD = SpendingGuard.nextCheckpoint(after: state.nextSpendCheckpointUSD, spentUSD: spentUSD)
+                            break
+                        }
                         let spentStr = SpendingGuard.formatUSD(spentUSD)
                         state.nextSpendCheckpointUSD = SpendingGuard.nextCheckpoint(after: state.nextSpendCheckpointUSD, spentUSD: spentUSD)
                         state.hadApprovalPause = true
@@ -1496,7 +1781,8 @@ enum ContinuousLoopConfig {
                     var tickFirstInferRecorded = false
                     let tInfer = ProcessInfo.processInfo.systemUptime
                     let activeThinkingLevel = state.metacognition.level
-                    let activeEngineBadge = "\(engineLabel) · \(ThinkingPolicy.hudBadge(level: activeThinkingLevel, trigger: state.metacognition.trigger))"
+                    let escSuffix = isModelEscalated ? " · ESCALATED" : ""
+                    let activeEngineBadge = "\(engineLabel) · \(ThinkingPolicy.hudBadge(level: activeThinkingLevel, trigger: state.metacognition.trigger))\(escSuffix)"
                     let tickFailedBefore = state.hadFailures
                     let tickActionsBefore = state.totalActions
                     let tickFrameSeqBefore = state.lastSentFrameSeq
@@ -1515,7 +1801,6 @@ enum ContinuousLoopConfig {
                         anchorWindowTopLeft: curBounds
                     )
 
-                    let isReadOnlyQuestion = task.pausedQuestionMode
                     let silentAction = OutputBudget.wantsSilentAction(request: task.request, pausedQuestionMode: isReadOnlyQuestion)
                     let allowedActions = isReadOnlyQuestion ? ["done", "answer"] : FastActionDSL.allLoopActions
                     let continuousPromptAddon = isContinuousSession
@@ -1525,8 +1810,30 @@ enum ContinuousLoopConfig {
                         level: activeThinkingLevel,
                         allowSelfEscalation: state.metacognition.mode == .adaptive && !isReadOnlyQuestion
                     ) + OutputBudget.promptDirective(silentAction: silentAction)
+                    let useAntigravityJSON = (configSnapshot.backend == .antigravity)
                     let loopSystemPrompt: String
-                    if isReadOnlyQuestion {
+                    if useAntigravityJSON {
+                        // Keep system prompt byte-identical across turns so ACP standby session & prompt cache stay 100% hot!
+                        loopSystemPrompt = AntigravityFastKernel.systemPrompt(unleashed: self.unleashed)
+                        var perTickDirectives: [String] = []
+                        if isReadOnlyQuestion {
+                            perTickDirectives.append("READ-ONLY QUESTION MODE: Answer ONLY using {\"steps\":[{\"action\":\"done\",\"argument\":\"<short clear answer>\"}]}. Do NOT perform any desktop actions.")
+                        } else if !continuousPromptAddon.isEmpty {
+                            perTickDirectives.append(continuousPromptAddon.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        if activeThinkingLevel == .off {
+                            perTickDirectives.append(silentAction
+                                ? "Act immediately on token 1 with zero chatter; emit empty argument for done."
+                                : "Act immediately on token 1 with zero deliberation.")
+                        }
+                        if !perTickDirectives.isEmpty, let lastMsg = state.history.popLast() {
+                            state.history.append(ModelConfig.LoopMessage(
+                                role: lastMsg.role,
+                                text: lastMsg.text + "\n" + perTickDirectives.joined(separator: "\n"),
+                                image: lastMsg.image
+                            ))
+                        }
+                    } else if isReadOnlyQuestion {
                         loopSystemPrompt = FastActionDSL.systemPrompt + thinkingDirective + "\nPAUSED TASK READ-ONLY QUESTION MODE: Answer ONLY using `done <short clear answer>`. Do NOT perform mouse, keyboard, app, or URL actions. Keep paused task intact (\(task.pausedGoalSummary))."
                     } else if allowMotorEscalation && isMotorOverride {
                         let base = self.unleashed
@@ -1538,14 +1845,46 @@ enum ContinuousLoopConfig {
                     } else {
                         loopSystemPrompt = FastActionDSL.systemPrompt + thinkingDirective + continuousPromptAddon
                     }
+
+                    let thoughtThrottle = ThoughtHUDThrottle()
+                    let hudStep = state.rounds + 1
+                    let hudObsMs = state.lastObsMs
+                    let hudBrainMs: Int? = state.lastBrainMs > 0 ? state.lastBrainMs : nil
+                    let hudActMs: Int? = state.lastActMs > 0 ? state.lastActMs : nil
+                    let hudBounds: CGRect? = curBounds
+                    let thoughtCallback: (@Sendable (String) -> Void)?
+                    if useAntigravityJSON {
+                        thoughtCallback = { chunk in
+                            guard let snippet = thoughtThrottle.append(chunk) else { return }
+                            Task { @MainActor in
+                                LiveExecutionHUD.shared.update(
+                                    phase: .thinking,
+                                    engine: activeEngineBadge,
+                                    headline: "Thinking: \(snippet)",
+                                    detail: isContinuousSession ? "Continuous autopilot · Esc / F10 or touch mouse to take over" : "",
+                                    step: hudStep,
+                                    continuous: isContinuousSession,
+                                    obsMs: hudObsMs,
+                                    brainMs: hudBrainMs,
+                                    actMs: hudActMs,
+                                    anchorWindowTopLeft: hudBounds
+                                )
+                            }
+                        }
+                    } else {
+                        thoughtCallback = nil
+                    }
+
                     let result = try await StreamPlanner.streamFastLoop(
-                        config: configSnapshot,
+                        config: turnConfig,
                         system: loopSystemPrompt,
                         messages: state.history,
                         promptCacheKey: promptCacheKey,
                         allowedActions: allowedActions,
                         thinkingLevel: activeThinkingLevel,
-                        silentAction: silentAction
+                        silentAction: silentAction,
+                        nativeJSON: useAntigravityJSON,
+                        onThought: thoughtCallback
                     ) { item in
                         guard token == self.generation, !Task.isCancelled else {
                             shouldContinueLoop = false
@@ -1584,16 +1923,23 @@ enum ContinuousLoopConfig {
                         let tickActed = state.totalActions > tickActionsBefore
                         let tickVisualDelta = (curFrameForTick != nil && curFrameForTick!.sequence > tickFrameSeqBefore)
                         let tickFailedNow = (!tickFailedBefore && state.hadFailures) || state.lastActionFailed
+                        let progressed = (tickActed && !tickFailedNow) || tickVisualDelta
                         state.metacognition.recordTickTelemetry(
-                            progressed: (tickActed && !tickFailedNow) || tickVisualDelta,
+                            progressed: progressed,
                             failed: tickFailedNow
                         )
+                        if progressed && !tickFailedNow {
+                            state.modelEscalation.recordProgress()
+                        } else if !isReadOnlyQuestion {
+                            _ = state.modelEscalation.recordStuck(escalationModel: escalationCandidate)
+                        }
                     }
+                    state.lastTurnWasModelEscalated = isModelEscalated
 
                     guard token == self.generation, !Task.isCancelled else { return }
                     let turnCostUSD = SpendingGuard.estimateTurnUSD(
-                        backend: configSnapshot.backend,
-                        model: configSnapshot.effectiveModel,
+                        backend: turnConfig.backend,
+                        model: turnConfig.effectiveModel,
                         inputChars: tickText.count + loopSystemPrompt.count,
                         hasImage: outgoingImage != nil
                     )
@@ -1605,6 +1951,34 @@ enum ContinuousLoopConfig {
                         state.totalInferMs += Int(((ProcessInfo.processInfo.systemUptime - tInfer) * 1000).rounded())
                     }
                     state.rounds += 1
+                    if !stepResults.isEmpty {
+                        state.executedActionLog.append(contentsOf: stepResults.map { String($0.prefix(120)) })
+                        if state.executedActionLog.count > 24 {
+                            state.executedActionLog.removeFirst(state.executedActionLog.count - 24)
+                        }
+                    }
+                    if configSnapshot.backend == .antigravity {
+                        state.hadWarmACPSession = HarnessRuntime.shared.isACPSessionWarm
+                        let acpTurns = HarnessRuntime.shared.acpTurnCount
+                        let windowIdx = max(0, (state.rounds - 1) / 10)
+                        if acpTurns >= HarnessRuntime.acpPrecompactTriggerTurn && state.lastACPPrecompactWindow != windowIdx {
+                            state.lastACPPrecompactWindow = windowIdx
+                            let handoffBox = state.acpHandoffBox
+                            let taskReq = task.request
+                            let priorHandoff = state.latestAppliedHandoff
+                            let actionsSnap = state.executedActionLog
+                            let roundsSnap = state.rounds
+                            Task.detached(priority: .utility) {
+                                let summary = await ContinuousMemoryCompactor.buildSessionHandoffSummary(
+                                    originalTask: taskReq,
+                                    priorHandoff: priorHandoff,
+                                    recentActions: actionsSnap,
+                                    totalRounds: roundsSnap
+                                )
+                                handoffBox.store(summary)
+                            }
+                        }
+                    }
                     state.ledger.acknowledge(version: state.lastOfferedLedgerVersion)
                     if !result.rawText.isEmpty {
                         state.history.append(ModelConfig.LoopMessage(role: "assistant", text: result.rawText))
@@ -1788,7 +2162,7 @@ enum ContinuousLoopConfig {
                 let badge: VerificationBadge? = (state.totalActions > 0 && modeSnapshot.allowsChanges)
                     ? (state.hadFailures ? .needsAttention : .executed)
                     : nil
-                if badge == .executed && !state.userTookOver && !self.privateSession && !task.pausedQuestionMode && !state.compiledSkillSteps.isEmpty {
+                if badge == .executed && !state.userTookOver && !self.privateSession && !self.isolatedSession && !task.pausedQuestionMode && !state.compiledSkillSteps.isEmpty {
                     _ = ParameterizedSkillCompiler.shared.learn(
                         intent: task.request,
                         app: self.name,
@@ -1936,15 +2310,20 @@ enum ContinuousLoopConfig {
                 pointerNorm: pointerNorm
             )
 
+            let isAgySpeech = (configSnap.backend == .antigravity)
+            let speechSys = isAgySpeech
+                ? AntigravityFastKernel.systemPrompt(unleashed: self.unleashed)
+                : (FastActionDSL.systemPrompt + ThinkingPolicy.promptDirective(level: .off) + OutputBudget.promptDirective(silentAction: true))
             var acted = false
             _ = try? await StreamPlanner.streamFastLoop(
                 config: configSnap,
-                system: FastActionDSL.systemPrompt + ThinkingPolicy.promptDirective(level: .off) + OutputBudget.promptDirective(silentAction: true),
-                messages: [ModelConfig.LoopMessage(role: "user", text: prompt, image: outgoingImg)],
+                system: speechSys,
+                messages: [ModelConfig.LoopMessage(role: "user", text: prompt, image: isAgySpeech && cachedControls.count >= 6 ? nil : outgoingImg)],
                 promptCacheKey: cacheKey,
                 allowedActions: FastActionDSL.allLoopActions,
                 thinkingLevel: .off,
-                silentAction: true
+                silentAction: true,
+                nativeJSON: isAgySpeech
             ) { item in
                 guard self.generation == gen, self.turn == token, !Task.isCancelled else { return false }
                 switch item {
@@ -1974,7 +2353,7 @@ enum ContinuousLoopConfig {
                 case .releaseAll:
                     _ = HoldTracker.shared.releaseAll()
                     return true
-                case .holdEdge, .timedKey, .clickSemantic, .typeIntoSemantic, .menuSemantic, .spotlight, .awaitSettle, .watchChange, .recallFrame, .thinkDeep, .escalate:
+                case .holdEdge, .timedKey, .clickSemantic, .typeIntoSemantic, .menuSemantic, .spotlight, .paste, .switchTab, .waitFor, .requestScreenshot, .awaitSettle, .watchChange, .recallFrame, .thinkDeep, .escalate:
                     return false
                 case .command(let move):
                     guard let cmd = try? Planner.command(move, view: obs) else { return false }

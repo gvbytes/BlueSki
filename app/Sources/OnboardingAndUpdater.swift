@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Combine
 import CryptoKit
 import Foundation
 import SwiftUI
@@ -275,6 +276,8 @@ enum BlueskiUpdater {
             && !CommandLine.arguments.contains("--smoke-ui")
             && !CommandLine.arguments.contains("--check-control")
             && !CommandLine.arguments.contains("--doctor")
+            && !CommandLine.arguments.contains("--run-prompt")
+            && !CommandLine.arguments.contains("--prompt")
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -315,18 +318,58 @@ private struct OnboardingView: View {
     @ObservedObject var session: Session
     let onFinish: () -> Void
     @State private var step = 1
-    @State private var acceptedDisclosure = false
     @State private var probes: [LocalServerProbe] = []
     @State private var axOK = AXIsProcessTrusted()
     @State private var screenOK = CGPreflightScreenCaptureAccess()
     @State private var micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     @State private var speechOK = SFSpeechRecognizer.authorizationStatus() == .authorized
+    @State private var showTCCFixHint = false
+    @State private var tccStatusMessage = ""
+
+    private let permTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     private func refreshPerms() {
         axOK = AXIsProcessTrusted()
         screenOK = CGPreflightScreenCaptureAccess()
         micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         speechOK = SFSpeechRecognizer.authorizationStatus() == .authorized
+        session.updatePermission()
+        if axOK && screenOK {
+            showTCCFixHint = false
+            tccStatusMessage = ""
+        }
+    }
+
+    private func relaunchApp() {
+        let appURL = Bundle.main.bundleURL
+        guard appURL.pathExtension == "app" else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func resetOwnTCCPermissions() {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return }
+        tccStatusMessage = "Resetting macOS permission entry…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            for service in ["Accessibility", "ScreenCapture"] {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                p.arguments = ["reset", service, bundleID]
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                try? p.run()
+                p.waitUntilExit()
+            }
+            DispatchQueue.main.async {
+                self.tccStatusMessage = "Cleared stale macOS cache. Click Allow… again, then Relaunch Blueski."
+                self.refreshPerms()
+            }
+        }
     }
 
     var body: some View {
@@ -336,7 +379,7 @@ private struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Blueski Setup · Step \(step) of 3")
                         .font(.system(size: 16, weight: .bold))
-                    Text(step == 1 ? "Privacy & macOS Permissions" : step == 2 ? "Choose Your AI Brain" : "Try a Safe Scripted Demo")
+                    Text(step == 1 ? "macOS Permissions (Optional — Skip Anytime)" : step == 2 ? "Choose Your AI Brain" : "Ready to Go")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -355,28 +398,55 @@ private struct OnboardingView: View {
             if step == 1 {
                 ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("What leaves your Mac")
+                    Text("macOS Permissions (live-checked every second)")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text("• Built-in commands, Saved Routines, Apple Intelligence, Local Whisper, and loopback (127.0.0.1) Ollama/LM Studio/vLLM servers stay on your Mac. Apple Speech runs on-device when supported by your selected language, or may use Apple's speech servers otherwise.\n• Cloud providers (Codex, Claude Code, Antigravity, OpenAI, Gemini, OpenRouter) receive only the active window screenshot, accessibility labels, and your request when invoked.\n• Password fields (AXSecureTextField) and apps excluded via Vision right-click are never captured or sent.\n• Press Esc twice from any app to stop immediately and release all held keys.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    permRow("Accessibility", granted: axOK, desc: "Click buttons, type, scroll, and detect mouse takeover.", pane: "Privacy_Accessibility")
+                    permRow("Screen Recording", granted: screenOK, desc: "See visual canvases/OCR. macOS requires Relaunch after enabling.", pane: "Privacy_ScreenCapture")
+                    permRow("Microphone", granted: micOK, desc: "Voice commands & push-to-talk (Hold ⌥ Space).", pane: "Privacy_Microphone")
+                    permRow("Speech Recognition", granted: speechOK, desc: "Optional if using Apple Speech (not needed for Local Whisper/Parakeet).", pane: "Privacy_SpeechRecognition")
 
-                    Toggle("I understand what Blueski shares with my chosen provider.", isOn: $acceptedDisclosure)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 12, weight: .medium))
+                    if !axOK || !screenOK {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Button("Relaunch Blueski") { relaunchApp() }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                Button(showTCCFixHint ? "Hide fix steps" : "Already enabled but not detected?") {
+                                    showTCCFixHint.toggle()
+                                }
+                                .font(.system(size: 11))
+                                .foregroundStyle(accentSky)
+                                .buttonStyle(.plain)
+                            }
+                            if showTCCFixHint {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("macOS caches app signatures across updates. If Blueski already shows ON in System Settings, click below to clear its stale permission cache (or remove Blueski with ‘−’ in System Settings and re-add it), then click Relaunch.")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button("Clear stale permission cache & re-ask") { resetOwnTCCPermissions() }
+                                        .font(.system(size: 11, weight: .medium))
+                                        .controlSize(.small)
+                                    if !tccStatusMessage.isEmpty {
+                                        Text(tccStatusMessage)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(accentSky)
+                                    }
+                                }
+                                .padding(8)
+                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
 
                     Divider()
 
-                    Text("macOS Permissions (grant what you need)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    permRow("Accessibility", granted: axOK, desc: "Click buttons, type, scroll, and detect when you move the mouse.", pane: "Privacy_Accessibility")
-                    permRow("Screen Recording", granted: screenOK, desc: "See the active window, OCR text, and verify clicks.", pane: "Privacy_ScreenCapture")
-                    permRow("Microphone", granted: micOK, desc: "Voice commands & push-to-talk (Hold ⌥ Space).", pane: "Privacy_Microphone")
-                    permRow("Speech Recognition", granted: speechOK, desc: "Transcribe commands with Apple Speech.", pane: "Privacy_SpeechRecognition")
-                    Button("Refresh permission status") { refreshPerms() }
-                        .font(.system(size: 11))
-                        .foregroundStyle(accentSky)
+                    Text("Privacy note: Password fields (AXSecureTextField) are always protected, and press Esc twice anytime for instant stop. Cloud providers only receive your active window when you invoke them.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 }
             } else if step == 2 {
@@ -482,12 +552,14 @@ private struct OnboardingView: View {
             HStack {
                 if step > 1 {
                     Button("Back") { step -= 1 }
+                } else {
+                    Button("Skip Setup") { onFinish() }
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if step < 3 {
                     Button("Continue") { step += 1 }
                         .buttonStyle(.borderedProminent)
-                        .disabled(step == 1 && !acceptedDisclosure)
                 } else {
                     Button("Finish Setup") { onFinish() }
                         .buttonStyle(.borderedProminent)
@@ -498,6 +570,7 @@ private struct OnboardingView: View {
         .frame(width: 520, height: 500)
         .preferredColorScheme(.dark)
         .onAppear { refreshPerms() }
+        .onReceive(permTimer) { _ in refreshPerms() }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in refreshPerms() }
     }
 

@@ -341,4 +341,34 @@ final class ContinuousMemoryCompactor: @unchecked Sendable {
         if joined.count <= maxChars { return joined }
         return String(joined.suffix(maxChars))
     }
+
+    /// Build a compact `[SESSION MEMORY HANDOFF]` block asynchronously before an ACP context rollover
+    /// (turn 7 of 10) so Turn 11 starts on a fresh standby session at Turn-1 speed with zero memory loss.
+    static func buildSessionHandoffSummary(
+        originalTask: String,
+        priorHandoff: String,
+        recentActions: [String],
+        totalRounds: Int,
+        maxChars: Int = 1_400
+    ) async -> String {
+        var lines: [String] = []
+        lines.append("[SESSION MEMORY HANDOFF — fresh context window after \(totalRounds) turns]")
+        lines.append("Original goal: \(originalTask.prefix(240))")
+        if !priorHandoff.isEmpty {
+            let trimmedPrior = priorHandoff
+                .replacingOccurrences(of: "[SESSION MEMORY HANDOFF", with: "Earlier window")
+                .prefix(420)
+            lines.append("Prior summary: \(trimmedPrior)")
+        }
+        let recent = recentActions.suffix(12)
+        if !recent.isEmpty {
+            lines.append("Completed actions (do NOT repeat these):")
+            for (idx, act) in recent.enumerated() {
+                lines.append("\(idx + 1). \(act.prefix(110))")
+            }
+        }
+        lines.append("Continue seamlessly from the live desktop state.")
+        let out = lines.joined(separator: "\n")
+        return out.count > maxChars ? String(out.prefix(maxChars)) : out
+    }
 }

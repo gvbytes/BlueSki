@@ -92,6 +92,7 @@ enum VerificationBadge: String, Equatable, Sendable {
     }
     @Published var hasPausedGoal = false
     var pausedGoal:PausedGoalSnapshot?
+    var taskAgendaStack = TaskAgendaStack()
     struct CapturedPointer {
         let point:CGPoint
         let at:TimeInterval
@@ -280,6 +281,12 @@ enum VerificationBadge: String, Equatable, Sendable {
     func toggleUnleash() {
         setUnleashed(!unleashed)
     }
+    var forceContinuousLoop = false
+    var isolatedSession = false
+    var headlessCLIMode = false
+    var cliMaxSeconds: TimeInterval? = nil
+    var cliMaxTicks: Int? = nil
+    var onEmergencyStopHook: (() -> Void)? = nil
     @Published var liveAudioActive = false
     @Published var inputPausedByHotkey = false
     var activeFeedbackLedger: ActionFeedbackLedger?
@@ -424,6 +431,7 @@ enum VerificationBadge: String, Equatable, Sendable {
     func clearPausedGoal() {
         pausedGoal = nil
         hasPausedGoal = false
+        taskAgendaStack.clear()
     }
 
     func pauseTask(_ reason:String? = nil) {
@@ -567,7 +575,80 @@ enum VerificationBadge: String, Equatable, Sendable {
             _ = CodexAppServer.shared.steerActiveTurn(text: "LIVE SIDE QUESTION (answer briefly without stopping task): \(question)")
             status = "Side question queued · \(String(question.prefix(58)))"
             return true
+        case .detour(let detourRequest):
+            pushDetourAndRun(detourRequest)
+            return true
         }
+    }
+
+    /// Pause the active goal onto `taskAgendaStack` and run a temporary detour immediately.
+    /// When the detour finishes cleanly, `endGoal` automatically restores the prior app and resumes the paused task.
+    func pushDetourAndRun(_ detourRequest: String) {
+        if let active = goal, !active.pausedQuestionMode {
+            let item = PausedTaskItem(
+                request: active.request,
+                history: active.history,
+                appBundleID: target?.bundleIdentifier,
+                appName: name,
+                host: activeHost,
+                actionsCompleted: active.actionsCompleted > 0 ? active.actionsCompleted : active.history.count,
+                pausedAt: ProcessInfo.processInfo.systemUptime
+            )
+            _ = taskAgendaStack.push(item)
+        }
+        let keepListening = handsFree
+        SpeechHesitationGate.shared.clear()
+        SpeculativeEngine.shared.cancel()
+        speechLoopTask?.cancel(); speechLoopTask = nil
+        HarnessRuntime.shared.cancelActive()
+        GeminiLiveClient.shared.cancelActiveTurn()
+        OpenAIResponsesSocket.shared.close()
+        confirmPill.dismiss()
+        companion.hide()
+        generation = UUID()
+        run?.cancel(); run = nil
+        steps = []; pending = nil; approval = ""
+        goal = nil; busy = false; ownLaunch = false
+        clear(); restorePanel()
+        handsFree = keepListening
+        status = "Detour · \(String(detourRequest.prefix(56)))"
+        LiveExecutionHUD.shared.update(
+            phase: .thinking,
+            headline: "Detour: \(String(detourRequest.prefix(56)))",
+            detail: taskAgendaStack.isEmpty ? "" : "Will auto-resume paused task after",
+            continuous: true
+        )
+        submit(detourRequest)
+    }
+
+    /// Auto-resume the most recent fresh paused task from `taskAgendaStack` after a detour completes.
+    @discardableResult
+    func resumeNextAgendaTaskIfFresh() -> Bool {
+        guard !busy, goal == nil,
+              let nextTask = taskAgendaStack.popFresh() else { return false }
+        guard provider.ready else { return false }
+        if let bid = nextTask.appBundleID,
+           bid != target?.bundleIdentifier,
+           let priorApp = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+            priorApp.activate()
+        }
+        help = false; clear(); forget(); text = ""; steps = []
+        var resumed = Goal(request: nextTask.request, previous: privateSession ? [] : conversationMemory.contextItems)
+        resumed.history = nextTask.history
+        resumed.actionsCompleted = nextTask.actionsCompleted
+        resumed.reflexEligible = false
+        let doneSummary = nextTask.history.suffix(6).joined(separator: "; ")
+        resumed.recoveryHint = "[RESUMED TASK] Returning from detour to \(nextTask.appName). Continue ONLY unfinished work; never repeat completed actions (\(nextTask.actionsCompleted) done\(doneSummary.isEmpty ? "" : ": \(doneSummary)"))."
+        goal = resumed
+        status = "Resuming · \(String(nextTask.request.prefix(56)))"
+        if autoRun { expanded = false; toastVisible = true }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard let self, self.goal?.request == nextTask.request, !self.busy else { return }
+            self.refresh()
+            self.startPlanner()
+        }
+        return true
     }
     /// F8 / Ctrl+Opt+F8: Pause keyboard & mouse control while keeping screen observation + voice running.
     func pauseInputOnly() {
@@ -608,10 +689,53 @@ enum VerificationBadge: String, Equatable, Sendable {
         }
     }
 
+    func configureForHeadlessCLI(
+        backend: Backend?,
+        model: String?,
+        thinking: ThinkingMode?,
+        unleash: Bool,
+        continuous: Bool,
+        isolated: Bool,
+        maxSeconds: TimeInterval,
+        maxTicks: Int
+    ) {
+        persistUnleash = false
+        headlessCLIMode = true
+        forceContinuousLoop = continuous
+        isolatedSession = isolated
+        cliMaxSeconds = maxSeconds
+        cliMaxTicks = maxTicks
+        autoRun = true
+        visionEnabled = CGPreflightScreenCaptureAccess()
+        if unleash {
+            SafetyGuard.processUnleashOverride = true
+            unleashed = true
+        }
+        if let thinking {
+            ThinkingMode.processOverride = thinking
+        }
+        if let backend {
+            provider.backend = backend
+            if model == nil || model?.isEmpty == true {
+                provider.model = CLILocator.defaultModel(for: backend)
+            }
+        }
+        if let model, !model.isEmpty {
+            provider.model = model
+        }
+        if isolated {
+            conversation = []
+            taskContext.clear()
+            conversationMemory = ConversationMemory()
+        }
+        LiveExecutionHUD.shared.suppressed = true
+    }
+
     func emergencyStop() {
         InputAuthorityGate.shared.revoke()
         Events.releaseAllModifiers()
         stop("Emergency stop · F10 / Esc ×2")
+        onEmergencyStopHook?()
     }
     func elapsedTag() -> String {
         guard actionStartTime > 0 else {return ""}
@@ -753,6 +877,13 @@ enum VerificationBadge: String, Equatable, Sendable {
                 steerPausedGoal(revised)
                 return
             }
+        }
+        if TaskAgendaStack.isDiscardPausedCommand(value) {
+            taskAgendaStack.clear()
+            clearPausedGoal()
+            status = "Discarded paused tasks."
+            if !expanded { flashToast(duration: 2.0) }
+            return
         }
         if let source = LiveIntent.source(value,previewOpen:camera.isOpen,activeApp:name) {
             startLiveTask(value, source:source)

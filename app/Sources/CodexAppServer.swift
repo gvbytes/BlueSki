@@ -114,7 +114,7 @@ final class CodexAppServer: @unchecked Sendable {
     private static func desktopToolSchema() -> [String:Any] { [
         "type":"function",
         "name":"desktop",
-        "description":"Execute 1 to 6 desktop actions on macOS, then receive a fresh screenshot of the resulting screen. Prefer click by integer ID from Numbered controls when listed; use click_xy (0..1000 window coords) for unlabeled visual icons or screen text.",
+        "description":"Execute 1 to 24 desktop actions on macOS, then receive a fresh screenshot of the resulting screen. Prefer click by integer ID from Numbered controls when listed; use click_xy (0..1000 window coords) for unlabeled visual icons or screen text.",
         "inputSchema":[
             "type":"object",
             "properties":[
@@ -122,7 +122,7 @@ final class CodexAppServer: @unchecked Sendable {
                 "steps":[
                     "type":"array",
                     "minItems":1,
-                    "maxItems":6,
+                    "maxItems":24,
                     "items":[
                         "type":"object",
                         "properties":[
@@ -196,7 +196,7 @@ final class CodexAppServer: @unchecked Sendable {
        Actions: open, visit (https:// URL), click (integer ID), click_xy / double_click_xy / right_click_xy ("x,y" 0..1000), drag ("x1,y1->x2,y2" or "x1,y1->x2,y2|shift" for exact circles/squares), point, type (single-line text), key, scroll ("up"/"down"), wait ("1"/"2"), search, annotate_box ("x,y,w,h|caption"), annotate_circle ("x,y,r|caption"), annotate_line ("x1,y1,x2,y2|caption"), annotate_label ("x,y|caption").
         For a follow-up search in a browser, use the visible search field inside the current page. Keep the current tab. Use external search or a new tab only when explicitly requested. If the field is hidden, reveal it first.
        key: \(Shortcut.plannerHint)
-       Batch 1 to 6 tightly-coupled steps on the SAME screen (stop batch right after open, visit, or drag so Blueski verifies the resulting screen/canvas).
+       Batch up to 20 tightly-coupled steps on the SAME screen (e.g. clicking and filling visible inputs, checkboxes, or radio buttons in one call; stop batch right after open, visit, scroll, tab switch, or drag so Blueski verifies the resulting screen/canvas). Before re-typing into a field that already has text, send key `cmd+a` first so text is never duplicated. For segmented HTML date/time inputs, click the first segment on the left edge of the field and type digits in the exact order shown by the field's placeholder (e.g. DDMMYYYY or MMDDYYYY).
     2. `files`: Instant native screenshots (op:"screenshot"), region crops (op:"copy_region", x/y/w/h), 1-15s screen recordings (op:"record"), file/folder copy, move, mkdir, list, latest, find, read_text, write_text, reveal, open_file, clipboard_read, clipboard_write. ALWAYS use `files` instead of clicking around Finder!
     3. `camera`: Capture a crisp un-mirrored photo from the Mac webcam whenever the user asks you to look at something physical (diary, notebook, paper, whiteboard, object).
     When given a camera photo containing written tasks (such as a diary or checklist), carefully read EVERY task from the handwriting/print and execute ALL safe tasks step-by-step using `desktop` and `files`.
@@ -1153,6 +1153,7 @@ final class CodexAppServer: @unchecked Sendable {
                     var finished = false
                     var expectedTurnID = ""
                     var replyText = ""
+                    var activeMessagePhase:String? = nil
                     var rounds = 0
                     var pendingEvents:[[String:Any]] = []
                     let startedAt = ProcessInfo.processInfo.systemUptime
@@ -1281,7 +1282,7 @@ final class CodexAppServer: @unchecked Sendable {
                         let note = (args["note"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
                         let rawSteps = args["steps"] as? [[String:Any]] ?? []
                         var parsedSteps:[Decision] = []
-                        for item in rawSteps.prefix(6) {
+                        for item in rawSteps.prefix(24) {
                             if let a = item["action"] as? String,
                                let v = (item["argument"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines),
                                !v.isEmpty {
@@ -1312,15 +1313,25 @@ final class CodexAppServer: @unchecked Sendable {
                                 }
                             }
                         }
+                    case "item/started":
+                        if let item = p["item"] as? [String:Any], item["type"] as? String == "agentMessage" {
+                            let phase = item["phase"] as? String
+                            box.stateLock.withLock {
+                                box.replyText = ""
+                                box.activeMessagePhase = phase
+                            }
+                        }
                     case "item/agentMessage/delta":
                         if let delta = p["delta"] as? String, !delta.isEmpty {
-                            let (latest, curRounds, activeTools) = box.stateLock.withLock { () -> (String, Int, Int) in
+                            let (latest, curRounds, activeTools, msgPhase) = box.stateLock.withLock { () -> (String, Int, Int, String?) in
                                 box.replyText += delta
-                                return (box.replyText, box.rounds, box.inFlightTools)
+                                return (box.replyText, box.rounds, box.inFlightTools, box.activeMessagePhase)
                             }
                             onDelta(latest)
-                            // Cut off runaway closing essays on silent action commands immediately after actions succeeded.
-                            if OutputBudget.shouldCutClosingChatter(
+                            // Only cut runaway closing essays on an explicit final_answer item — NEVER interrupt
+                            // intermediate commentary emitted between tool calls!
+                            if msgPhase == "final_answer",
+                               OutputBudget.shouldCutClosingChatter(
                                 replyText: latest,
                                 rounds: curRounds,
                                 inFlightTools: activeTools,

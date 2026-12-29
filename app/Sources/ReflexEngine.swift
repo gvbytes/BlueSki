@@ -244,7 +244,7 @@ final class ReflexEngine: @unchecked Sendable {
             if s.kind == "clickLabel" && SafetyGuard.isRiskyLabel(s.value) {return}
             if s.kind == "visit", let u = URL(string:s.value), SafetyGuard.isRiskyURL(u) {return}
             if s.kind == "key" {
-                guard let sc = Shortcut.parse(s.value), !SafetyGuard.isRiskyShortcut(sc) else {return}
+                guard let sc = Shortcut.parse(s.value), !SafetyGuard.isRiskyShortcut(sc, profile:.strict) else {return}
             }
         }
 
@@ -334,7 +334,7 @@ final class ReflexEngine: @unchecked Sendable {
                 guard let pt = NormalizedPoint.parse(s.value) else {return nil}
                 result.append(.rightClickXY(pt))
             case "key":
-                guard let k = Shortcut.parse(s.value), !SafetyGuard.isRiskyShortcut(k) else {return nil}
+                guard let k = Shortcut.parse(s.value), !SafetyGuard.isRiskyShortcut(k, profile:.strict) else {return nil}
                 result.append(.key(k))
             case "scroll":
                 result.append(.scroll(s.value == "up" ? -1 : 1))

@@ -87,6 +87,113 @@ enum BrowserContext {
         }
         return PageInfo(url:addressFallback, host:addressFallback?.host?.lowercased(), title:title)
     }
+
+    /// Enumerate open tabs of a browser window via macOS Accessibility (zero AppleEvents popups).
+    static func listTabs(in window:AXUIElement, maxTabs:Int = 14) -> [(title:String, selected:Bool, element:AXUIElement)] {
+        var found:[(title:String, selected:Bool, element:AXUIElement)] = []
+        var seen = Set<String>()
+        var queue = [window]
+        var cursor = 0
+        let deadline = Date().addingTimeInterval(0.09)
+
+        func tabTitle(of el:AXUIElement) -> String? {
+            for k in ["AXTitle","AXDescription"] {
+                if let s:String = ax(el, k) {
+                    let t = s.trimmingCharacters(in:.whitespacesAndNewlines)
+                    if !t.isEmpty { return String(t.prefix(64)) }
+                }
+            }
+            if let kids:[AXUIElement] = ax(el, "AXChildren") {
+                for kid in kids.prefix(4) {
+                    if (ax(kid, "AXRole") as String?) == "AXStaticText",
+                       let v:String = ax(kid, "AXValue") {
+                        let t = v.trimmingCharacters(in:.whitespacesAndNewlines)
+                        if !t.isEmpty { return String(t.prefix(64)) }
+                    }
+                }
+            }
+            return nil
+        }
+
+        while cursor < queue.count && cursor < 240 && found.count < maxTabs && Date() < deadline {
+            let el = queue[cursor]; cursor += 1
+            let role:String = ax(el, "AXRole") ?? ""
+            if role == "AXWebArea" { continue }
+            let subrole:String = ax(el, "AXSubrole") ?? ""
+            if role == "AXTab" || subrole == "AXTabButton" {
+                if let title = tabTitle(of:el) {
+                    let isSel = (ax(el, "AXSelected") as Bool?) == true
+                        || ((ax(el, "AXValue") as NSNumber?)?.intValue ?? 0) >= 1
+                    let key = title.lowercased()
+                    if seen.insert(key).inserted {
+                        found.append((title:title, selected:isSel, element:el))
+                    }
+                }
+                continue
+            }
+            if role == "AXTabGroup" {
+                let kids:[AXUIElement] = (ax(el, "AXTabs") as [AXUIElement]?) ?? (ax(el, "AXChildren") as [AXUIElement]?) ?? []
+                for kid in kids.prefix(maxTabs + 6) {
+                    let kRole:String = ax(kid, "AXRole") ?? ""
+                    let kSub:String = ax(kid, "AXSubrole") ?? ""
+                    if kRole == "AXRadioButton" || kRole == "AXTab" || kSub == "AXTabButton" {
+                        if let title = tabTitle(of:kid) {
+                            let isSel = (ax(kid, "AXSelected") as Bool?) == true
+                                || ((ax(kid, "AXValue") as NSNumber?)?.intValue ?? 0) >= 1
+                            let key = title.lowercased()
+                            if seen.insert(key).inserted {
+                                found.append((title:title, selected:isSel, element:kid))
+                                if found.count >= maxTabs { break }
+                            }
+                        }
+                    } else if queue.count < 240 {
+                        queue.append(kid)
+                    }
+                }
+                continue
+            }
+            if queue.count < 240, let kids:[AXUIElement] = ax(el, "AXChildren") {
+                queue.append(contentsOf:kids.prefix(240 - queue.count))
+            }
+        }
+        return found
+    }
+
+    /// Score how closely a tab title matches a user/model query (pure token/substring matching, zero hardcoding).
+    static func scoreTabMatch(title:String, query:String) -> Int {
+        let t = title.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+        let q = query.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !t.isEmpty, !q.isEmpty else { return 0 }
+        if t == q { return 100 }
+        if t.hasPrefix(q) { return 85 }
+        if t.contains(q) { return 70 }
+        let qTokens = q.split(whereSeparator:{ !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 2 }
+        guard !qTokens.isEmpty else { return 0 }
+        let hits = qTokens.filter { t.contains($0) }.count
+        return hits == 0 ? 0 : (hits * 50) / qTokens.count
+    }
+
+    /// Activate the best-matching open browser tab directly via macOS Accessibility.
+    static func activateTab(matching query:String, in window:AXUIElement) -> String? {
+        let tabs = listTabs(in:window)
+        var best:(score:Int, title:String, selected:Bool, el:AXUIElement)? = nil
+        for tab in tabs {
+            let s = scoreTabMatch(title:tab.title, query:query)
+            if s > (best?.score ?? 0) {
+                best = (s, tab.title, tab.selected, tab.element)
+            }
+        }
+        guard let winner = best, winner.score >= 25 else { return nil }
+        if winner.selected { return winner.title }
+        if AXUIElementPerformAction(winner.el, "AXPress" as CFString) == .success {
+            return winner.title
+        }
+        if AXUIElementSetAttributeValue(winner.el, "AXSelected" as CFString, kCFBooleanTrue) == .success {
+            return winner.title
+        }
+        return nil
+    }
+
     static func normalizeWebURL(_ raw:String) -> URL? {
         let trimmed = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 2048, !trimmed.contains(where:{$0.isWhitespace || $0.isNewline}) else {return nil}

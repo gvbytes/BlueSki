@@ -364,7 +364,7 @@ final class ParameterizedSkillCompiler: @unchecked Sendable {
             guard let u = URL(string: step.target), !SafetyGuard.isRiskyURL(u) else { return false }
             return true
         case .key:
-            guard let sc = Shortcut.parse(step.target), !SafetyGuard.isRiskyShortcut(sc) else { return false }
+            guard let sc = Shortcut.parse(step.target), !SafetyGuard.isRiskyShortcut(sc, profile: .strict) else { return false }
             return true
         case .typeInto:
             return !SafetyGuard.isRiskyLabel(step.target)
@@ -382,7 +382,7 @@ final class ParameterizedSkillCompiler: @unchecked Sendable {
             case .visit:
                 guard let u = Visit.validateHTTPS(s.target), !SafetyGuard.isRiskyURL(u) else { return false }
             case .key:
-                guard let sc = Shortcut.parse(s.target), !SafetyGuard.isRiskyShortcut(sc) else { return false }
+                guard let sc = Shortcut.parse(s.target), !SafetyGuard.isRiskyShortcut(sc, profile: .strict) else { return false }
             case .open:
                 if s.target.isEmpty || s.target.count > 80 || s.target.contains("/") || s.target.contains(":") { return false }
             case .type:

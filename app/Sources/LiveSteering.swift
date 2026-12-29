@@ -12,8 +12,85 @@ enum MidFlightIntent: Equatable, Sendable {
     case steer(String)
     /// Non-disruptive read-only side question answered in-flight without abandoning the active goal.
     case sideQuestion(String)
+    /// Explicit temporary detour ("wait, first open X") that pauses the active task and auto-resumes after finishing.
+    case detour(String)
     /// Room filler / background noise — ignore completely.
     case ignore
+}
+
+/// Snapshot of a paused task kept on `TaskAgendaStack` for automatic post-detour resumption.
+struct PausedTaskItem: Equatable, Sendable {
+    let request: String
+    let history: [String]
+    let appBundleID: String?
+    let appName: String
+    let host: String
+    let actionsCompleted: Int
+    let pausedAt: TimeInterval
+}
+
+/// Bounded (max depth 2, 90 s TTL) detour/auto-resume stack so voice detours cleanly return to prior work
+/// without ever resurrecting stale or destructive instructions.
+struct TaskAgendaStack: Equatable, Sendable {
+    static let maxDepth = 2
+    static let ttlSeconds: TimeInterval = 90.0
+
+    private(set) var items: [PausedTaskItem] = []
+
+    var isEmpty: Bool { items.isEmpty }
+    var count: Int { items.count }
+
+    @discardableResult
+    mutating func push(_ item: PausedTaskItem) -> Bool {
+        // Never stash destructive goals onto the auto-resume stack.
+        if SafetyGuard.isRiskyLabel(item.request, unleashed: false, profile: .balanced) {
+            return false
+        }
+        items.append(item)
+        if items.count > Self.maxDepth {
+            items.removeFirst(items.count - Self.maxDepth)
+        }
+        return true
+    }
+
+    mutating func popFresh(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> PausedTaskItem? {
+        while let last = items.popLast() {
+            if now - last.pausedAt <= Self.ttlSeconds {
+                return last
+            }
+        }
+        return nil
+    }
+
+    mutating func clear() {
+        items.removeAll()
+    }
+
+    static func isDiscardPausedCommand(_ raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
+            .lowercased()
+        return [
+            "discard paused task", "forget paused task", "drop paused task",
+            "discard previous task", "forget previous task", "drop previous task",
+            "cancel paused task", "clear paused tasks"
+        ].contains(low)
+    }
+
+    static func extractDetourRequest(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = trimmed.lowercased()
+        let prefixes = [
+            "wait, first ", "wait first ", "wait a second, first ", "hold on, first ", "hold on first ",
+            "before that, ", "before that ", "quick detour, ", "quick detour ", "detour, ", "detour ",
+            "first, ", "first "
+        ]
+        for p in prefixes where low.hasPrefix(p) {
+            let rest = String(trimmed.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.count >= 3 { return rest }
+        }
+        return nil
+    }
 }
 
 /// One queued live steering directive bound to an active session `generation`.
@@ -65,6 +142,10 @@ enum LiveSteeringClassifier {
         }
         if ReplyPolicy.isFiller(cleaned) {
             return .ignore
+        }
+
+        if let detourReq = TaskAgendaStack.extractDetourRequest(cleaned) {
+            return .detour(detourReq)
         }
 
         // Unwrap explicit revision lead-ins ("actually ...", "no, ...", "instead ...") into clean text.

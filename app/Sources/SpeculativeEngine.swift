@@ -348,9 +348,12 @@ struct SpeculativeDraft: @unchecked Sendable {
             if !numbered.isEmpty { userPrompt += "\nNumbered controls (use ID in `click <ID>` or coordinates 0..1000): \(numbered)" }
             if outgoingImage == nil { userPrompt += "\n(No screenshot attached for this screen; use AX controls or focus.)" }
 
-            let systemPrompt = unleashed
-                ? FastActionDSL.systemPrompt + "\nUNLEASHED MODE: User explicitly granted full unrestricted access. Execute all actions immediately; NEVER pause with `confirm` or refuse shortcuts/tabs/incognito/apps."
-                : FastActionDSL.systemPrompt
+            let isAgy = session.provider.backend == .antigravity
+            let systemPrompt = isAgy
+                ? AntigravityFastKernel.systemPrompt(unleashed: unleashed)
+                : (unleashed
+                    ? FastActionDSL.systemPrompt + "\nUNLEASHED MODE: User explicitly granted full unrestricted access. Execute all actions immediately; NEVER pause with `confirm` or refuse shortcuts/tabs/incognito/apps."
+                    : FastActionDSL.systemPrompt)
             let cacheKey = "blueski-fast-\(UUID().uuidString.prefix(8))"
             let configSnapshot = session.provider
 
@@ -360,9 +363,10 @@ struct SpeculativeDraft: @unchecked Sendable {
                 let res = try await StreamPlanner.streamFastLoop(
                     config:configSnapshot,
                     system:systemPrompt,
-                    messages:[ModelConfig.LoopMessage(role:"user", text:userPrompt, image:outgoingImage)],
+                    messages:[ModelConfig.LoopMessage(role:"user", text:userPrompt, image:isAgy && foundControls.count >= 6 ? nil : outgoingImage)],
                     promptCacheKey:cacheKey,
-                    allowedActions:FastActionDSL.allLoopActions
+                    allowedActions:FastActionDSL.allLoopActions,
+                    nativeJSON:isAgy
                 ) { item in
                     guard !Task.isCancelled else { return false }
                     // Buffer ONLY; zero execution or side effects until the final transcript matches!

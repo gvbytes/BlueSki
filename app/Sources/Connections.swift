@@ -20,7 +20,12 @@ import SwiftUI
     @ObservedObject var s: Session
     @ObservedObject private var soundStore = SoundTriggerStore.shared
     @ObservedObject private var soundMonitor = SoundTriggerMonitor.shared
+    @ObservedObject private var sttInstaller = LocalSTTInstaller.shared
     @AppStorage("speechPace") private var speechPace = SpeechPace.quick.rawValue
+    @AppStorage(SafetyProfile.defaultsKey) private var safetyProfileRaw = SafetyProfile.balanced.rawValue
+    @AppStorage("whisperMLXModel") private var whisperModelSelection = LocalSTTConfig.defaultWhisperMLXModel
+    @AppStorage("parakeetSTTModel") private var parakeetModelSelection = LocalSTTConfig.defaultParakeetModel
+    @AppStorage("moonshineSTTModel") private var moonshineModelSelection = LocalSTTConfig.defaultMoonshineModel
     @State private var soundFilter = ""
     @State private var selectedSoundID = ""
     @State private var newTriggerAction = ""
@@ -664,15 +669,45 @@ import SwiftUI
     // MARK: - Tab 2: Voice
 
     private var voiceTab: some View {
+        let _ = sttInstaller.installedRevision
         let activeSTT = STTEngineKind(rawValue: sttEngine) ?? .apple
         let sttInfo = LocalSTTConfig.statusSummary(for: activeSTT)
+        let engineModels = LocalSTTConfig.models(for: activeSTT)
+        let activeModelBinding: Binding<String> = Binding(
+            get: {
+                switch activeSTT {
+                case .whisper: return whisperModelSelection
+                case .parakeet: return parakeetModelSelection
+                case .moonshine: return moonshineModelSelection
+                case .apple: return ""
+                }
+            },
+            set: { newVal in
+                LocalSTTConfig.setSelectedModel(newVal, for: activeSTT)
+                switch activeSTT {
+                case .whisper: whisperModelSelection = newVal
+                case .parakeet: parakeetModelSelection = newVal
+                case .moonshine: moonshineModelSelection = newVal
+                case .apple: break
+                }
+                if LocalSTTConfig.isAvailable(activeSTT) {
+                    WarmLocalSTTServer.shared.prewarm(engine: activeSTT)
+                }
+            }
+        )
 
         return VStack(alignment: .leading, spacing: 10) {
             card {
                 VStack(alignment: .leading, spacing: 8) {
-                    sectionLabel("Speech Recognition")
+                    HStack {
+                        sectionLabel("Voice Platform (On-Device)")
+                        Spacer()
+                        Text(activeSTT == .apple ? "Built-in" : (sttInfo.ready ? "Installed ✓" : "Downloadable"))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(sttInfo.ready ? mint : .orange)
+                    }
                     segmentedPills(
-                        STTEngineKind.allCases.map { ($0.rawValue, $0.rawValue) },
+                        STTEngineKind.allCases.map { ($0.shortLabel, $0.rawValue) },
                         selection: $sttEngine
                     )
                     .onChange(of: sttEngine) { _, val in
@@ -684,6 +719,28 @@ import SwiftUI
                         }
                     }
 
+                    if !engineModels.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("Model")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.84))
+                            Spacer()
+                            Picker("", selection: activeModelBinding) {
+                                ForEach(engineModels) { opt in
+                                    Text("\(opt.label) (\(opt.sizeLabel))").tag(opt.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: 235)
+                        }
+                        if let currentOpt = engineModels.first(where: { $0.id == activeModelBinding.wrappedValue }) {
+                            Text(currentOpt.detail)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.54))
+                        }
+                    }
+
                     HStack(spacing: 6) {
                         Circle()
                             .fill(sttInfo.ready ? Color.green : Color.orange)
@@ -692,6 +749,48 @@ import SwiftUI
                             .font(.system(size: 10.5))
                             .foregroundStyle(sttInfo.ready ? .white.opacity(0.58) : Color.orange)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if activeSTT.isLocalServer {
+                        HStack(spacing: 8) {
+                            if sttInstaller.installingEngine == activeSTT {
+                                ProgressView().controlSize(.small)
+                                Text(sttInstaller.statusLine.isEmpty ? "Installing…" : sttInstaller.statusLine)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(mint)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Cancel") { sttInstaller.cancelInstall() }
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Button {
+                                    sttInstaller.install(engine: activeSTT, modelID: activeModelBinding.wrappedValue)
+                                } label: {
+                                    Label(sttInfo.ready ? "Download / Warm Model" : "Download & Install \(activeSTT.shortLabel)", systemImage: "arrow.down.circle.fill")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(mint, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(sttInstaller.installingEngine != nil)
+
+                                if sttInfo.ready {
+                                    Spacer()
+                                    Button("Remove") { sttInstaller.remove(engine: activeSTT) }
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                        if !sttInstaller.errorMessage.isEmpty {
+                            Text(sttInstaller.errorMessage)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 
@@ -1119,7 +1218,38 @@ import SwiftUI
     // MARK: - Tab 4: Privacy & Memory
 
     private var privacyTab: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let activeSafety = s.unleashed ? SafetyProfile.unleashed : (SafetyProfile(rawValue: safetyProfileRaw) ?? .balanced)
+        let safetyBinding = Binding<String>(
+            get: { activeSafety.rawValue },
+            set: { raw in
+                let prof = SafetyProfile(rawValue: raw) ?? .balanced
+                safetyProfileRaw = prof.rawValue
+                SafetyProfile.setSelected(prof)
+                s.setUnleashed(prof == .unleashed)
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            card {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        sectionLabel("Safety Level")
+                        Spacer()
+                        Text(activeSafety.rawValue)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(activeSafety == .unleashed ? .orange : mint)
+                    }
+                    segmentedPills(
+                        SafetyProfile.allCases.map { ($0.rawValue, $0.rawValue) },
+                        selection: safetyBinding
+                    )
+                    Text(activeSafety.summary)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.60))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             card {
                 toggleRow(
                     "Private session",
@@ -1267,7 +1397,12 @@ import SwiftUI
         if !config.backend.needsAPIKey || saveKeyToKeychain {
             config.savePreference()
         }
-        HarnessRuntime.shared.prewarm(backend: config.backend, model: config.effectiveModel, preferences:config.customPreferences)
+        HarnessRuntime.shared.prewarm(
+            backend: config.backend,
+            model: config.effectiveModel,
+            preferences: config.customPreferences,
+            systemPrompt: config.backend == .antigravity ? AntigravityFastKernel.systemPrompt(unleashed: s.unleashed) : ""
+        )
         s.settingsOpen = false
     }
 }

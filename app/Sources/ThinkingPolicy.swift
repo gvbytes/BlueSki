@@ -16,10 +16,17 @@ enum ThinkingMode: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 
     static let defaultsKey = "adaptiveThinkingMode"
+    private static let overrideLock = NSLock()
+    private static var _processOverride: ThinkingMode? = nil
+    static var processOverride: ThinkingMode? {
+        get { overrideLock.withLock { _processOverride } }
+        set { overrideLock.withLock { _processOverride = newValue } }
+    }
 
     static var selected: ThinkingMode {
         get {
-            ThinkingMode(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .adaptive
+            if let override = processOverride { return override }
+            return ThinkingMode(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .adaptive
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey)
@@ -350,6 +357,45 @@ enum ThinkingPolicy {
         }
     }
 
+    /// Resolve a stronger same-provider recovery model for 1-turn stuck-model escalation
+    /// (returns `nil` if already running a flagship/local/on-device model).
+    static func escalationModel(for backend: Backend, currentModel: String) -> String? {
+        let m = currentModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !m.isEmpty else { return nil }
+        switch backend {
+        case .antigravity:
+            if m.contains("helium") || m.contains("hydrogen-low") {
+                return "gemini-4-neon-medium"
+            }
+            if m.contains("carbon-low") {
+                return "gemini-4-carbon-high"
+            }
+            return nil
+        case .openAI:
+            if m.contains("mini") || m.contains("nano") {
+                return "gpt-4.1"
+            }
+            return nil
+        case .gemini:
+            if m.contains("flash") && !m.contains("live") {
+                return "gemini-2.5-pro"
+            }
+            return nil
+        case .claudeCode:
+            if m.contains("haiku") {
+                return "sonnet"
+            }
+            return nil
+        case .openRouter:
+            if m.contains("flash") || m.contains("mini") {
+                return "anthropic/claude-sonnet-4"
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
     /// Honest per-backend status description shown in Settings -> Brain.
     static func capabilitySummary(for backend: Backend, mode: ThinkingMode) -> String {
         if mode == .deep {
@@ -376,5 +422,50 @@ enum ThinkingPolicy {
         case .apple:
             return "On-device instant model (always zero-thinking)."
         }
+    }
+}
+
+/// 1-turn stuck-model escalation tracker for long-session stability:
+/// after 2 consecutive stalled/failed ticks, arms exactly ONE recovery turn on a stronger model
+/// within the same provider family, then drops immediately back to the fast default model.
+struct ModelEscalationTracker: Equatable, Sendable {
+    static let stuckThreshold = 2
+    let maxEscalationsPerGoal: Int
+    private(set) var consecutiveStuck = 0
+    private(set) var escalatedTurnsUsed = 0
+    private(set) var escalateNextTurn = false
+
+    init(maxEscalationsPerGoal: Int = 3) {
+        self.maxEscalationsPerGoal = max(1, maxEscalationsPerGoal)
+    }
+
+    @discardableResult
+    mutating func recordStuck(escalationModel: String?) -> Bool {
+        consecutiveStuck += 1
+        if let esc = escalationModel, !esc.isEmpty,
+           consecutiveStuck >= Self.stuckThreshold,
+           escalatedTurnsUsed < maxEscalationsPerGoal {
+            escalateNextTurn = true
+            return true
+        }
+        return false
+    }
+
+    mutating func recordProgress() {
+        consecutiveStuck = 0
+        escalateNextTurn = false
+    }
+
+    mutating func selectTurnModel(baseModel: String, escalationModel: String?) -> (model: String, escalated: Bool) {
+        if escalateNextTurn,
+           let esc = escalationModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !esc.isEmpty,
+           esc.caseInsensitiveCompare(baseModel.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
+            escalateNextTurn = false
+            consecutiveStuck = 0
+            escalatedTurnsUsed += 1
+            return (esc, true)
+        }
+        return (baseModel, false)
     }
 }
