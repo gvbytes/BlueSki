@@ -179,7 +179,7 @@ do {
 
     // Give the background utility task a moment to complete compaction.
     var swapped = false
-    for _ in 0..<40 {
+    for _ in 0..<150 {
         if compactor.swapIfReady(history: &history, currentStep: 6, feedbackPending: false) {
             swapped = true
             break

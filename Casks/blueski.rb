@@ -1,6 +1,6 @@
 cask "blueski" do
-  version "1.0.0"
-  sha256 "212b5b06f66a654947f74f55d48059b4489a4fd1d75a18155e58fc1b5041064c"
+  version "1.1.0"
+  sha256 "57bcfc933d1a6385efcf5816ff05e418f99e08919dc3c6b4c82166c434cae8ed"
 
   url "https://github.com/gvbytes/BlueSki/releases/download/V#{version}/Blueski-#{version}-Mac.dmg"
   name "Blueski"
