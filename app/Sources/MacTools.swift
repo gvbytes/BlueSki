@@ -361,8 +361,8 @@ enum MacTools {
         lastScreenshotURL = destURL
 
         if copyToClipboard {
-            let nsImage = NSImage(cgImage:captured, size:NSSize(width:captured.width, height:captured.height))
             await MainActor.run {
+                let nsImage = NSImage(cgImage:captured, size:NSSize(width:captured.width, height:captured.height))
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.writeObjects([nsImage, destURL as NSURL])
@@ -431,8 +431,8 @@ enum MacTools {
         lastScreenshotURL = destURL
 
         if copyToClipboard {
-            let nsImage = NSImage(cgImage:cropped, size:NSSize(width:cropped.width, height:cropped.height))
             await MainActor.run {
+                let nsImage = NSImage(cgImage:cropped, size:NSSize(width:cropped.width, height:cropped.height))
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.writeObjects([nsImage, destURL as NSURL])
